@@ -74,7 +74,7 @@ pub(crate) struct SessionInner {
     pub profile_token: IfaceToken<Arc<RegisteredProfile>>,
     pub single_sessions: Mutex<HashMap<dbus::Path<'static>, SingleSessionTerm>>,
     pub event_sub_tx: mpsc::Sender<SubscriptionReq>,
-    dbus_task: JoinHandle<connection::IOResourceError>,
+    dbus_task: Option<JoinHandle<connection::IOResourceError>>,
     pub adapter_discovery_filter: Mutex<HashMap<String, DiscoveryFilter>>,
 }
 
@@ -146,8 +146,24 @@ impl SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        // documentation for dbus_tokio::connection::IOResource indicates it is abortable
-        self.dbus_task.abort();
+        // Stop functions (e.g. StopDiscovery) still need this task to read their reply.
+        // Aborting it first leaves them waiting on a reply nothing reads, holding the
+        // connection open, and the bus keeps queueing signals for it meanwhile.
+        let Some(dbus_task) = self.dbus_task.take() else { return };
+        let stopping: Vec<_> =
+            self.single_sessions.get_mut().drain().map(|(_, (_, termed_rx))| termed_rx).collect();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    for termed_rx in stopping {
+                        let _ = termed_rx.await;
+                    }
+                    // documentation for dbus_tokio::connection::IOResource indicates it is abortable
+                    dbus_task.abort();
+                });
+            }
+            Err(_) => dbus_task.abort(),
+        }
     }
 }
 
@@ -251,7 +267,7 @@ impl Session {
             profile_token,
             single_sessions: Mutex::new(HashMap::new()),
             event_sub_tx,
-            dbus_task,
+            dbus_task: Some(dbus_task),
             adapter_discovery_filter: Mutex::new(HashMap::new()),
         });
 
@@ -543,9 +559,10 @@ impl Event {
                 }
             }
 
-            let _ = connection.remove_match(msg_match_add.token()).await;
-            let _ = connection.remove_match(msg_match_removed.token()).await;
-            let _ = connection.remove_match(msg_match_prop.token()).await;
+            // Closing the connection removes these matches. Awaiting RemoveMatch here would wait
+            // on a reply nothing reads once the session's D-Bus task is aborted, holding the
+            // connection open meanwhile. Naming the matches keeps them alive in this task.
+            drop((msg_match_add, msg_match_removed, msg_match_prop));
             log::trace!("Terminated event loop for {}", &connection.unique_name());
         });
 
