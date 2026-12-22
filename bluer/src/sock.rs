@@ -159,6 +159,17 @@ where
     Ok((fd, sa))
 }
 
+/// Whether the socket polls writable now.
+///
+/// A Bluetooth socket does not while its connection is being established.
+pub fn is_writable(socket: &OwnedFd) -> Result<bool> {
+    let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    if unsafe { libc::poll(&mut fd, 1, 0) } == -1 {
+        return Err(Error::last_os_error());
+    }
+    Ok(fd.revents & libc::POLLOUT != 0)
+}
+
 /// Initiate a connection on a socket to the specified address.
 pub fn connect<SA>(socket: &OwnedFd, sa: SA) -> Result<()>
 where
@@ -356,6 +367,9 @@ macro_rules! sock_priv {
                         match guard.try_io(|inner| {
                             let err: c_int = sock::getsockopt(inner.get_ref(), SOL_SOCKET, SO_ERROR)?;
                             match err {
+                                // The socket was registered before it connected, when it already polled
+                                // writable, so this readiness may be older than the connection attempt.
+                                0 if !sock::is_writable(inner.get_ref())? => Err(ErrorKind::WouldBlock.into()),
                                 0 => Ok(()),
                                 EINPROGRESS | EAGAIN => Err(ErrorKind::WouldBlock.into()),
                                 _ => Err(Error::from_raw_os_error(err)),
