@@ -1,6 +1,6 @@
 //! Bluetooth session.
 
-mod event;
+pub(crate) mod event;
 
 use dbus::{message::MatchRule, nonblock::SyncConnection};
 use dbus_crossroads::{Crossroads, IfaceToken};
@@ -26,8 +26,8 @@ use crate::{
     Adapter, DiscoveryFilter, Error, ErrorKind, Result,
 };
 
-pub(crate) use self::event::Event;
-use self::event::{EventReceiver, LegacyEventReceiver, SubscriptionReq};
+use self::event::SubscriptionReq;
+pub(crate) use self::event::{Event, EventReceiver};
 
 #[cfg(feature = "mesh")]
 use crate::mesh::{
@@ -127,14 +127,7 @@ impl SessionInner {
         }
     }
 
-    pub async fn events(&self, path: dbus::Path<'static>, child_objects: bool) -> Result<LegacyEventReceiver> {
-        let events = self.events_fallible(path, child_objects).await?;
-        Ok(events.into_legacy())
-    }
-
-    pub(crate) async fn events_fallible(
-        &self, path: dbus::Path<'static>, child_objects: bool,
-    ) -> Result<EventReceiver> {
+    pub(crate) async fn events(&self, path: dbus::Path<'static>, child_objects: bool) -> Result<EventReceiver> {
         Event::subscribe(&mut self.event_sub_tx.clone(), path, child_objects).await
     }
 }
@@ -195,6 +188,43 @@ impl Debug for Session {
     }
 }
 
+pub(crate) struct LegacyStream<S> {
+    inner: S,
+    done: bool,
+}
+
+impl<S> Unpin for LegacyStream<S> where S: Unpin {}
+
+impl<S, T> Stream for LegacyStream<S>
+where
+    S: Stream<Item = Result<T>> + Unpin,
+{
+    type Item = T;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.done {
+            return std::task::Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(item))) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(Some(Err(_))) | std::task::Poll::Ready(None) => {
+                self.done = true;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+pub(crate) fn legacy_stream<S, T>(stream: S) -> LegacyStream<S>
+where
+    S: Stream<Item = Result<T>> + Unpin,
+{
+    LegacyStream { inner: stream, done: false }
+}
+
 /// Bluetooth session event.
 #[cfg_attr(docsrs, doc(cfg(feature = "bluetoothd")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,6 +234,28 @@ pub enum SessionEvent {
     AdapterAdded(String),
     /// Adapter removed.
     AdapterRemoved(String),
+}
+
+fn map_session_events(events: EventReceiver) -> futures::stream::BoxStream<'static, Result<SessionEvent>> {
+    events
+        .filter_map(|event| {
+            futures::future::ready(match event {
+                Ok(Event::ObjectAdded { object, interfaces })
+                    if interfaces.iter().any(|interface| interface == adapter::INTERFACE) =>
+                {
+                    Adapter::parse_dbus_path(&object).map(|name| Ok(SessionEvent::AdapterAdded(name.to_owned())))
+                }
+                Ok(Event::ObjectRemoved { object, interfaces })
+                    if interfaces.iter().any(|interface| interface == adapter::INTERFACE) =>
+                {
+                    Adapter::parse_dbus_path(&object)
+                        .map(|name| Ok(SessionEvent::AdapterRemoved(name.to_owned())))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+        })
+        .boxed()
 }
 
 impl Session {
@@ -384,22 +436,61 @@ impl Session {
 
     /// Stream adapter added and removed events.
     pub async fn events(&self) -> Result<impl Stream<Item = SessionEvent>> {
+        let events = self.events_fallible().await?;
+        Ok(legacy_stream(events))
+    }
+
+    /// Stream adapter added and removed events, including terminal event errors.
+    pub async fn events_fallible(&self) -> Result<impl Stream<Item = Result<SessionEvent>>> {
         let obj_events = self.inner.events(adapter::PATH.into(), true).await?;
-        let events = obj_events.filter_map(|evt| async move {
-            match evt {
-                Event::ObjectAdded { object, interfaces }
-                    if interfaces.iter().any(|i| i == adapter::INTERFACE) =>
-                {
-                    Adapter::parse_dbus_path(&object).map(|name| SessionEvent::AdapterAdded(name.to_string()))
-                }
-                Event::ObjectRemoved { object, interfaces }
-                    if interfaces.iter().any(|i| i == adapter::INTERFACE) =>
-                {
-                    Adapter::parse_dbus_path(&object).map(|name| SessionEvent::AdapterRemoved(name.to_string()))
-                }
-                _ => None,
-            }
-        });
-        Ok(events)
+        Ok(map_session_events(obj_events))
+    }
+}
+
+#[cfg(test)]
+mod fallible_events_tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::collections::HashSet;
+
+    fn adapter_event(name: &str, added: bool) -> Event {
+        let object = format!("/org/bluez/{name}").into();
+        let interfaces = HashSet::from([adapter::INTERFACE.to_owned()]);
+        if added {
+            Event::ObjectAdded { object, interfaces }
+        } else {
+            Event::ObjectRemoved { object, interfaces }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_fallible_events_return_ordered_overflow() {
+        let receiver = event::test_receiver(
+            2,
+            vec![adapter_event("hci0", true), adapter_event("hci0", false), adapter_event("hci1", true)],
+        );
+        let mut events = map_session_events(receiver);
+
+        assert_eq!(events.next().await.unwrap().unwrap(), SessionEvent::AdapterAdded("hci0".to_owned()));
+        assert_eq!(events.next().await.unwrap().unwrap(), SessionEvent::AdapterRemoved("hci0".to_owned()));
+        assert_eq!(events.next().await.unwrap().unwrap_err().kind, ErrorKind::EventQueueOverflow);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_event_stream_ends_at_overflow() {
+        let receiver = event::test_receiver(1, vec![adapter_event("hci0", true), adapter_event("hci0", false)]);
+        let mut events = legacy_stream(map_session_events(receiver));
+
+        assert_eq!(events.next().await.unwrap(), SessionEvent::AdapterAdded("hci0".to_owned()));
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_cannot_bypass_bounded_session_limits() {
+        let receiver = event::test_receiver(0, vec![adapter_event("hci0", true)]);
+        let mut events = legacy_stream(map_session_events(receiver));
+
+        assert!(events.next().await.is_none());
     }
 }

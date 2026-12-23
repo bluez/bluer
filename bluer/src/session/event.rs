@@ -314,28 +314,13 @@ impl Stream for EventReceiver {
     }
 }
 
-pub(crate) struct LegacyEventReceiver {
-    inner: EventReceiver,
-}
-
-impl Unpin for LegacyEventReceiver {}
-
-impl Stream for LegacyEventReceiver {
-    type Item = Event;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.get_mut().inner).poll_next(cx) {
-            Poll::Ready(Some(Ok(event))) => Poll::Ready(Some(event)),
-            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+#[cfg(test)]
+pub(crate) fn test_receiver(count: usize, events: Vec<Event>) -> EventReceiver {
+    let (tx, rx) = bounded_queue(count, usize::MAX, usize::MAX).unwrap();
+    for event in events {
+        let _ = tx.try_send(event, 1);
     }
-}
-
-impl EventReceiver {
-    pub(crate) fn into_legacy(self) -> LegacyEventReceiver {
-        LegacyEventReceiver { inner: self }
-    }
+    EventReceiver { inner: rx }
 }
 
 struct Subscription {

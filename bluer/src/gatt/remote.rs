@@ -373,7 +373,7 @@ impl Characteristic {
         let values = events.filter_map(move |evt| {
             let _token = &token;
             async move {
-                if let Event::PropertiesChanged { changed, .. } = evt {
+                if let Ok(Event::PropertiesChanged { changed, .. }) = evt {
                     for property in CharacteristicProperty::from_prop_map(changed) {
                         if let CharacteristicProperty::CachedValue(value) = property {
                             return Some(value);

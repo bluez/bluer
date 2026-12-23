@@ -25,10 +25,10 @@ use crate::{
     adv::{Advertisement, AdvertisementHandle, Capabilities, Feature, PlatformFeature, SecondaryChannel},
     all_dbus_objects, device,
     device::Device,
-    gatt,
+    gatt, legacy_stream,
     monitor::MonitorManager,
-    Address, AddressType, Error, ErrorKind, Event, InternalErrorKind, Modalias, Result, SessionInner,
-    SingleSessionToken, SERVICE_NAME, TIMEOUT,
+    Address, AddressType, Error, ErrorKind, Event, EventReceiver, InternalErrorKind, Modalias, Result,
+    SessionInner, SingleSessionToken, SERVICE_NAME, TIMEOUT,
 };
 
 pub(crate) const INTERFACE: &str = "org.bluez.Adapter1";
@@ -37,6 +37,34 @@ pub(crate) const PREFIX: &str = "/org/bluez/";
 
 /// Default adapter name.
 pub(crate) const DEFAULT_NAME: &str = "hci0";
+
+fn map_adapter_events(
+    name: Arc<String>, events: EventReceiver,
+) -> futures::stream::BoxStream<'static, Result<AdapterEvent>> {
+    events
+        .flat_map(move |event| match event {
+            Ok(Event::ObjectAdded { object, .. }) => match Device::parse_dbus_path(&object) {
+                Some((adapter, address)) if adapter == *name => {
+                    stream::once(async move { Ok(AdapterEvent::DeviceAdded(address)) }).boxed()
+                }
+                _ => stream::empty().boxed(),
+            },
+            Ok(Event::ObjectRemoved { object, .. }) => match Device::parse_dbus_path(&object) {
+                Some((adapter, address)) if adapter == *name => {
+                    stream::once(async move { Ok(AdapterEvent::DeviceRemoved(address)) }).boxed()
+                }
+                _ => stream::empty().boxed(),
+            },
+            Ok(Event::PropertiesChanged { changed, .. }) => stream::iter(
+                AdapterProperty::from_prop_map(changed)
+                    .into_iter()
+                    .map(|property| Ok(AdapterEvent::PropertyChanged(property))),
+            )
+            .boxed(),
+            Err(error) => stream::once(async move { Err(error) }).boxed(),
+        })
+        .boxed()
+}
 
 /// Interface to a Bluetooth adapter.
 #[cfg_attr(docsrs, doc(cfg(feature = "bluetoothd")))]
@@ -272,27 +300,16 @@ impl Adapter {
     ///
     /// The stream ends when the adapter is removed.
     pub async fn events(&self) -> Result<impl Stream<Item = AdapterEvent>> {
-        let name = self.name.clone();
+        let events = self.events_fallible().await?;
+        Ok(legacy_stream(events))
+    }
+
+    /// Streams adapter property and device changes, including terminal event errors.
+    ///
+    /// The stream ends when the adapter is removed.
+    pub async fn events_fallible(&self) -> Result<impl Stream<Item = Result<AdapterEvent>>> {
         let events = self.inner.events(self.dbus_path.clone(), true).await?;
-        let stream = events.flat_map(move |event| match event {
-            Event::ObjectAdded { object, .. } => match Device::parse_dbus_path(&object) {
-                Some((adapter, address)) if adapter == *name => {
-                    stream::once(async move { AdapterEvent::DeviceAdded(address) }).boxed()
-                }
-                _ => stream::empty().boxed(),
-            },
-            Event::ObjectRemoved { object, .. } => match Device::parse_dbus_path(&object) {
-                Some((adapter, address)) if adapter == *name => {
-                    stream::once(async move { AdapterEvent::DeviceRemoved(address) }).boxed()
-                }
-                _ => stream::empty().boxed(),
-            },
-            Event::PropertiesChanged { changed, .. } => stream::iter(
-                AdapterProperty::from_prop_map(changed).into_iter().map(AdapterEvent::PropertyChanged),
-            )
-            .boxed(),
-        });
-        Ok(stream)
+        Ok(map_adapter_events(self.name.clone(), events))
     }
 
     /// Registers an advertisement object to be sent over the LE
@@ -685,6 +702,45 @@ pub enum DiscoveryTransport {
     /// LE scan only
     #[strum(serialize = "le")]
     Le,
+}
+
+#[cfg(test)]
+mod fallible_events_tests {
+    use super::*;
+    use crate::session::event::test_receiver;
+
+    fn device_event(address: &str, added: bool) -> Event {
+        let object = format!("/org/bluez/hci0/dev_{}", address.replace(':', "_")).into();
+        if added {
+            Event::ObjectAdded { object, interfaces: HashSet::new() }
+        } else {
+            Event::ObjectRemoved { object, interfaces: HashSet::new() }
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_fallible_events_return_ordered_overflow() {
+        let first: Address = "00:11:22:33:44:55".parse().unwrap();
+        let second: Address = "66:77:88:99:AA:BB".parse().unwrap();
+        let receiver = test_receiver(
+            2,
+            vec![
+                device_event("00:11:22:33:44:55", true),
+                device_event("66:77:88:99:AA:BB", false),
+                device_event("CC:DD:EE:FF:00:11", true),
+            ],
+        );
+        let mut events = map_adapter_events(Arc::new("hci0".to_owned()), receiver);
+
+        assert!(
+            matches!(events.next().await.unwrap().unwrap(), AdapterEvent::DeviceAdded(address) if address == first)
+        );
+        assert!(
+            matches!(events.next().await.unwrap().unwrap(), AdapterEvent::DeviceRemoved(address) if address == second)
+        );
+        assert_eq!(events.next().await.unwrap().unwrap_err().kind, ErrorKind::EventQueueOverflow);
+        assert!(events.next().await.is_none());
+    }
 }
 
 impl Default for DiscoveryTransport {

@@ -17,12 +17,27 @@ use uuid::Uuid;
 use crate::{
     all_dbus_objects,
     gatt::{self, remote::Service, SERVICE_INTERFACE},
-    Adapter, Address, AddressType, Error, ErrorKind, Event, InternalErrorKind, Modalias, Result, SessionInner,
-    SERVICE_NAME, TIMEOUT,
+    legacy_stream, Adapter, Address, AddressType, Error, ErrorKind, Event, EventReceiver, InternalErrorKind,
+    Modalias, Result, SessionInner, SERVICE_NAME, TIMEOUT,
 };
 
 pub(crate) const INTERFACE: &str = "org.bluez.Device1";
 pub(crate) const BATTERY_INTERFACE: &str = "org.bluez.Battery1";
+
+fn map_device_events(events: EventReceiver) -> futures::stream::BoxStream<'static, Result<DeviceEvent>> {
+    events
+        .flat_map(|event| match event {
+            Ok(Event::PropertiesChanged { changed, .. }) => stream::iter(
+                DeviceProperty::from_prop_map(changed)
+                    .into_iter()
+                    .map(|property| Ok(DeviceEvent::PropertyChanged(property))),
+            )
+            .boxed(),
+            Ok(_) => stream::empty().boxed(),
+            Err(error) => stream::once(async move { Err(error) }).boxed(),
+        })
+        .boxed()
+}
 
 /// Interface to a Bluetooth device.
 #[cfg_attr(docsrs, doc(cfg(feature = "bluetoothd")))]
@@ -92,16 +107,16 @@ impl Device {
     ///
     /// The stream ends when the device is removed.
     pub async fn events(&self) -> Result<impl Stream<Item = DeviceEvent>> {
-        let events = self.inner.events(self.dbus_path.clone(), false).await?;
-        let stream = events.flat_map(move |event| match event {
-            Event::PropertiesChanged { changed, .. } => {
-                stream::iter(DeviceProperty::from_prop_map(changed).into_iter().map(DeviceEvent::PropertyChanged))
-                    .boxed()
-            }
-            _ => stream::empty().boxed(),
-        });
+        let events = self.events_fallible().await?;
+        Ok(legacy_stream(events))
+    }
 
-        Ok(stream)
+    /// Streams device property changes, including terminal event errors.
+    ///
+    /// The stream ends when the device is removed.
+    pub async fn events_fallible(&self) -> Result<impl Stream<Item = Result<DeviceEvent>>> {
+        let events = self.inner.events(self.dbus_path.clone(), false).await?;
+        Ok(map_device_events(events))
     }
 
     /// Wait until remote GATT services are resolved.
@@ -543,4 +558,40 @@ define_properties!(
 pub enum DeviceEvent {
     /// Property changed.
     PropertyChanged(DeviceProperty),
+}
+
+#[cfg(test)]
+mod fallible_events_tests {
+    use super::*;
+    use crate::session::event::test_receiver;
+    use dbus::arg::{PropMap, RefArg, Variant};
+
+    fn connected_event(connected: bool) -> Event {
+        let mut changed = PropMap::new();
+        let value: Box<dyn RefArg> = Box::new(connected);
+        changed.insert("Connected".to_owned(), Variant(value));
+        Event::PropertiesChanged {
+            object: "/org/bluez/hci0/dev_00_11_22_33_44_55".into(),
+            interface: INTERFACE.to_owned(),
+            changed,
+        }
+    }
+
+    #[tokio::test]
+    async fn device_fallible_events_return_ordered_overflow() {
+        let receiver =
+            test_receiver(2, vec![connected_event(true), connected_event(false), connected_event(true)]);
+        let mut events = map_device_events(receiver);
+
+        assert!(matches!(
+            events.next().await.unwrap().unwrap(),
+            DeviceEvent::PropertyChanged(DeviceProperty::Connected(true))
+        ));
+        assert!(matches!(
+            events.next().await.unwrap().unwrap(),
+            DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))
+        ));
+        assert_eq!(events.next().await.unwrap().unwrap_err().kind, ErrorKind::EventQueueOverflow);
+        assert!(events.next().await.is_none());
+    }
 }
