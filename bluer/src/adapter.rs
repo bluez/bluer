@@ -5,8 +5,10 @@ use dbus::{
     nonblock::{Proxy, SyncConnection},
     Path,
 };
+#[cfg(test)]
+use futures::future::BoxFuture;
 use futures::{
-    future::{self, BoxFuture},
+    future,
     stream::{self, SelectAll},
     Stream, StreamExt,
 };
@@ -14,18 +16,23 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{Debug, Formatter},
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
 };
 use strum::{Display, EnumString};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::{
     adv,
     adv::{Advertisement, AdvertisementHandle, Capabilities, Feature, PlatformFeature, SecondaryChannel},
-    all_dbus_objects, device,
+    all_dbus_objects,
+    completion::Completion,
+    device,
     device::Device,
     gatt, legacy_stream,
     monitor::MonitorManager,
@@ -50,30 +57,27 @@ pub enum DiscoveryRelease {
     DiscoveryStopped,
 }
 
-type StopDiscovery = Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>;
-
-struct ReleaseCompletion {
-    result: StdMutex<Option<Result<DiscoveryRelease>>>,
-    completed: Notify,
+enum StopDiscovery {
+    BlueZ {
+        dbus_path: Path<'static>,
+        connection: Arc<SyncConnection>,
+    },
+    #[cfg(test)]
+    Test(Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>),
 }
 
-impl ReleaseCompletion {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { result: StdMutex::new(None), completed: Notify::new() })
-    }
-
-    fn complete(&self, result: Result<DiscoveryRelease>) {
-        *self.result.lock().unwrap() = Some(result);
-        self.completed.notify_waiters();
-    }
-
-    async fn wait(&self) -> Result<DiscoveryRelease> {
-        loop {
-            let completed = self.completed.notified();
-            if let Some(result) = self.result.lock().unwrap().clone() {
-                return result;
+impl StopDiscovery {
+    async fn call(&self) -> Result<()> {
+        match self {
+            Self::BlueZ { dbus_path, connection } => {
+                log::trace!("{}: {}.StopDiscovery ()", dbus_path, SERVICE_NAME);
+                let proxy = Proxy::new(SERVICE_NAME, dbus_path.clone(), TIMEOUT, connection.clone());
+                let result = proxy.method_call(INTERFACE, "StopDiscovery", ()).await.map_err(Error::from);
+                log::trace!("{}: {}.StopDiscovery () -> {:?}", dbus_path, SERVICE_NAME, &result);
+                result
             }
-            completed.await;
+            #[cfg(test)]
+            Self::Test(stop) => stop().await,
         }
     }
 }
@@ -87,15 +91,37 @@ struct DiscoveryStateInner {
 
 pub(crate) struct DiscoveryState {
     inner: tokio::sync::Mutex<DiscoveryStateInner>,
+    daemon_state: AtomicU8,
     stop: StopDiscovery,
 }
 
+const DISCOVERY_STOPPED: u8 = 0;
+const DISCOVERY_ACTIVE: u8 = 1;
+const DISCOVERY_STOPPING: u8 = 2;
+
 impl DiscoveryState {
     fn new(stop: StopDiscovery) -> Self {
-        Self { inner: tokio::sync::Mutex::new(DiscoveryStateInner::default()), stop }
+        Self {
+            inner: tokio::sync::Mutex::new(DiscoveryStateInner::default()),
+            daemon_state: AtomicU8::new(DISCOVERY_STOPPED),
+            stop,
+        }
     }
 
     async fn acquire<F>(self: &Arc<Self>, start: F) -> Result<DiscoveryLease>
+    where
+        F: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let state = self.clone();
+        tokio::spawn(async move {
+            let result = state.acquire_inner(start).await;
+            let _ = ready_tx.send(result);
+        });
+        ready_rx.await.map_err(|_| Error::new(ErrorKind::Failed))?
+    }
+
+    async fn acquire_inner<F>(self: &Arc<Self>, start: F) -> Result<DiscoveryLease>
     where
         F: std::future::Future<Output = Result<()>>,
     {
@@ -103,13 +129,15 @@ impl DiscoveryState {
         if let Some(error) = &inner.poisoned {
             return Err(error.clone());
         }
-        if inner.leases.is_empty() {
-            start.await?;
-        }
         let id = inner.next_lease;
-        inner.next_lease = inner.next_lease.checked_add(1).ok_or_else(|| Error::new(ErrorKind::Failed))?;
+        let next_lease = id.checked_add(1).ok_or_else(|| Error::new(ErrorKind::Failed))?;
+        if self.daemon_state.load(Ordering::Acquire) == DISCOVERY_STOPPED {
+            start.await?;
+            self.daemon_state.store(DISCOVERY_ACTIVE, Ordering::Release);
+        }
+        inner.next_lease = next_lease;
         inner.leases.insert(id);
-        let completion = ReleaseCompletion::new();
+        let completion = Arc::new(Completion::new());
         let (release_tx, release_rx) = oneshot::channel();
         let state = self.clone();
         let task_completion = completion.clone();
@@ -120,7 +148,7 @@ impl DiscoveryState {
         Ok(DiscoveryLease { id, release_tx: Some(release_tx), completion })
     }
 
-    async fn release_lease(&self, id: u64, completion: Arc<ReleaseCompletion>) {
+    async fn release_lease(&self, id: u64, completion: Arc<Completion<DiscoveryRelease>>) {
         let mut inner = self.inner.lock().await;
         if !inner.leases.remove(&id) {
             return;
@@ -131,8 +159,19 @@ impl DiscoveryState {
             return;
         }
 
-        match (self.stop)().await {
+        if self.daemon_state.load(Ordering::Acquire) == DISCOVERY_STOPPED {
+            drop(inner);
+            completion.complete(Ok(DiscoveryRelease::DiscoveryStopped));
+            return;
+        }
+        self.daemon_state.store(DISCOVERY_STOPPING, Ordering::Release);
+        match self.stop.call().await {
             Ok(()) => {
+                self.daemon_state.store(DISCOVERY_STOPPED, Ordering::Release);
+                drop(inner);
+                completion.complete(Ok(DiscoveryRelease::DiscoveryStopped));
+            }
+            Err(_) if self.daemon_state.load(Ordering::Acquire) == DISCOVERY_STOPPED => {
                 drop(inner);
                 completion.complete(Ok(DiscoveryRelease::DiscoveryStopped));
             }
@@ -146,14 +185,18 @@ impl DiscoveryState {
 
     async fn is_active(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.poisoned.is_some() || !inner.leases.is_empty()
+        inner.poisoned.is_some() || self.daemon_state.load(Ordering::Acquire) != DISCOVERY_STOPPED
+    }
+
+    fn mark_stopped(&self) {
+        self.daemon_state.store(DISCOVERY_STOPPED, Ordering::Release);
     }
 }
 
 struct DiscoveryLease {
     id: u64,
     release_tx: Option<oneshot::Sender<()>>,
-    completion: Arc<ReleaseCompletion>,
+    completion: Arc<Completion<DiscoveryRelease>>,
 }
 
 impl Debug for DiscoveryLease {
@@ -238,13 +281,17 @@ fn map_adapter_events(
 }
 
 fn discovery_events<S>(
-    known: Vec<Address>, events: S,
+    known: Vec<Address>, events: S, state: Arc<DiscoveryState>,
 ) -> futures::stream::BoxStream<'static, Result<AdapterEvent>>
 where
     S: Stream<Item = Result<AdapterEvent>> + Send + 'static,
 {
-    let change_events = events.take_while(|event| {
-        future::ready(!matches!(event, Ok(AdapterEvent::PropertyChanged(AdapterProperty::Discovering(false)))))
+    let change_events = events.take_while(move |event| {
+        let active = !matches!(event, Ok(AdapterEvent::PropertyChanged(AdapterProperty::Discovering(false))));
+        if !active {
+            state.mark_stopped();
+        }
+        future::ready(active)
     });
     let known_events = stream::iter(known).map(|address| Ok(AdapterEvent::DeviceAdded(address)));
     known_events.chain(change_events).boxed()
@@ -391,32 +438,23 @@ impl Adapter {
     pub async fn discover_devices_managed(&self) -> Result<ManagedDiscovery> {
         let events = self.events_fallible().await?;
         let known = self.device_addresses().await?;
-        let dbus_path = self.dbus_path.clone();
-        let connection = self.inner.connection.clone();
-        let stop: StopDiscovery = Arc::new(move || {
-            let dbus_path = dbus_path.clone();
-            let connection = connection.clone();
-            Box::pin(async move {
-                log::trace!("{}: {}.StopDiscovery ()", &dbus_path, SERVICE_NAME);
-                let proxy = Proxy::new(SERVICE_NAME, dbus_path.clone(), TIMEOUT, connection);
-                let result = proxy.method_call(INTERFACE, "StopDiscovery", ()).await.map_err(Error::from);
-                log::trace!("{}: {}.StopDiscovery () -> {:?}", &dbus_path, SERVICE_NAME, &result);
-                result
-            })
-        });
+        let stop =
+            StopDiscovery::BlueZ { dbus_path: self.dbus_path.clone(), connection: self.inner.connection.clone() };
         let state = {
             let mut states = self.inner.adapter_discovery_state.lock().await;
             states.entry(self.name().to_owned()).or_insert_with(|| Arc::new(DiscoveryState::new(stop))).clone()
         };
+        let adapter = self.clone();
         let lease = state
-            .acquire(async {
-                let (): () =
-                    self.call_method("SetDiscoveryFilter", (self.discovery_filter().await.into_dict(),)).await?;
-                let (): () = self.call_method("StartDiscovery", ()).await?;
+            .acquire(async move {
+                let (): () = adapter
+                    .call_method("SetDiscoveryFilter", (adapter.discovery_filter().await.into_dict(),))
+                    .await?;
+                let (): () = adapter.call_method("StartDiscovery", ()).await?;
                 Ok(())
             })
             .await?;
-        Ok(ManagedDiscovery { events: discovery_events(known, events), lease })
+        Ok(ManagedDiscovery { events: discovery_events(known, events, state), lease })
     }
 
     /// This method starts the device discovery session and notifies of device property changes.
@@ -1048,14 +1086,14 @@ mod discovery_tests {
     use tokio::sync::Notify;
 
     fn state_with_stop(result: Result<()>, calls: Arc<AtomicUsize>) -> Arc<DiscoveryState> {
-        let stop: StopDiscovery = Arc::new(move || {
+        let stop = StopDiscovery::Test(Arc::new(move || {
             let result = result.clone();
             let calls = calls.clone();
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 result
             })
-        });
+        }));
         Arc::new(DiscoveryState::new(stop))
     }
 
@@ -1067,6 +1105,57 @@ mod discovery_tests {
             })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_acquire_still_stops_completed_discovery() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops.clone());
+        let started = Arc::new(Notify::new());
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let task_state = state.clone();
+        let task_started = started.clone();
+        let task = tokio::spawn(async move {
+            task_state
+                .acquire(async move {
+                    task_started.notify_one();
+                    let _ = finish_rx.await;
+                    Ok(())
+                })
+                .await
+        });
+
+        started.notified().await;
+        task.abort();
+        let _ = finish_tx.send(());
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            while stops.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled acquisition did not clean up");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_signal_avoids_redundant_stop_and_allows_restart() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops.clone());
+        let mut first = lease(&state, starts.clone()).await;
+
+        let stopped = stream::iter([Ok(AdapterEvent::PropertyChanged(AdapterProperty::Discovering(false)))]);
+        let mut events = discovery_events(Vec::new(), stopped, state.clone());
+        assert!(events.next().await.is_none());
+
+        assert_eq!(first.release().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        let mut second = lease(&state, starts.clone()).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(second.release().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1108,7 +1197,7 @@ mod discovery_tests {
         let stops_for_task = stops.clone();
         let started_for_task = started.clone();
         let finish_for_task = finish.clone();
-        let stop: StopDiscovery = Arc::new(move || {
+        let stop = StopDiscovery::Test(Arc::new(move || {
             let stops = stops_for_task.clone();
             let started = started_for_task.clone();
             let finish = finish_for_task.clone();
@@ -1118,7 +1207,7 @@ mod discovery_tests {
                 finish.notified().await;
                 Ok(())
             })
-        });
+        }));
         let state = Arc::new(DiscoveryState::new(stop));
         let mut lease = lease(&state, starts).await;
 
@@ -1156,9 +1245,10 @@ mod discovery_tests {
         let mut first = lease(&state, starts.clone()).await;
 
         assert_eq!(first.release().await.unwrap_err().kind, ErrorKind::Failed);
+        let next_starts = starts.clone();
         let next = state
-            .acquire(async {
-                starts.fetch_add(1, Ordering::SeqCst);
+            .acquire(async move {
+                next_starts.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })
             .await;
@@ -1199,7 +1289,8 @@ mod discovery_tests {
         let receiver =
             test_receiver(1, vec![device_event("66:77:88:99:AA:BB"), device_event("CC:DD:EE:FF:00:11")]);
         let mapped = map_adapter_events(Arc::new("hci0".to_owned()), receiver);
-        let mut events = discovery_events(vec![known], mapped);
+        let state = state_with_stop(Ok(()), Arc::new(AtomicUsize::new(0)));
+        let mut events = discovery_events(vec![known], mapped, state);
 
         assert!(
             matches!(events.next().await.unwrap().unwrap(), AdapterEvent::DeviceAdded(address) if address == known)
@@ -1217,7 +1308,8 @@ mod discovery_tests {
         let receiver =
             test_receiver(1, vec![device_event("66:77:88:99:AA:BB"), device_event("CC:DD:EE:FF:00:11")]);
         let mapped = map_adapter_events(Arc::new("hci0".to_owned()), receiver);
-        let mut events = legacy_stream(discovery_events(Vec::new(), mapped));
+        let state = state_with_stop(Ok(()), Arc::new(AtomicUsize::new(0)));
+        let mut events = legacy_stream(discovery_events(Vec::new(), mapped, state));
 
         assert!(
             matches!(events.next().await.unwrap(), AdapterEvent::DeviceAdded(address) if address == discovered)

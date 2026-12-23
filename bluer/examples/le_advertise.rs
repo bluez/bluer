@@ -1,23 +1,12 @@
 //! Perform a Bluetooth LE advertisement.
 
 use bluer::adv::Advertisement;
-use bluer::{EventLimits, SessionConfig};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> bluer::Result<()> {
     env_logger::init();
-    let session = bluer::Session::new_with_config(SessionConfig {
-        event_limits: Some(EventLimits {
-            max_subscriptions: 64,
-            raw_event_count: 256,
-            raw_event_bytes: 1024 * 1024,
-            max_event_bytes: 64 * 1024,
-            subscriber_event_count: 64,
-            subscriber_event_bytes: 256 * 1024,
-        }),
-    })
-    .await?;
+    let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
 

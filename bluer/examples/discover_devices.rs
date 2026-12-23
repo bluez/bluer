@@ -1,9 +1,7 @@
 //! Discover Bluetooth devices and list them.
 
-use bluer::{
-    Adapter, AdapterEvent, Address, DeviceEvent, DiscoveryFilter, DiscoveryTransport, EventLimits, SessionConfig,
-};
-use futures::{stream::SelectAll, StreamExt};
+use bluer::{Adapter, AdapterEvent, Address, DeviceEvent, DiscoveryFilter, DiscoveryTransport};
+use futures::{pin_mut, stream::SelectAll, StreamExt};
 use std::{collections::HashSet, env};
 
 async fn query_device(adapter: &Adapter, addr: Address) -> bluer::Result<()> {
@@ -42,17 +40,7 @@ async fn main() -> bluer::Result<()> {
     let filter_addr: HashSet<_> = env::args().filter_map(|arg| arg.parse::<Address>().ok()).collect();
 
     env_logger::init();
-    let session = bluer::Session::new_with_config(SessionConfig {
-        event_limits: Some(EventLimits {
-            max_subscriptions: 64,
-            raw_event_count: 256,
-            raw_event_bytes: 1024 * 1024,
-            max_event_bytes: 64 * 1024,
-            subscriber_event_count: 64,
-            subscriber_event_bytes: 256 * 1024,
-        }),
-    })
-    .await?;
+    let session = bluer::Session::new().await?;
     let adapter = session.default_adapter().await?;
     println!("Discovering devices using Bluetooth adapter {}\n", adapter.name());
     adapter.set_powered(true).await?;
@@ -70,21 +58,14 @@ async fn main() -> bluer::Result<()> {
     adapter.set_discovery_filter(filter).await?;
     println!("Using discovery filter:\n{:#?}\n\n", adapter.discovery_filter().await);
 
-    let mut device_events = adapter.discover_devices_managed().await?;
+    let device_events = adapter.discover_devices().await?;
+    pin_mut!(device_events);
 
     let mut all_change_events = SelectAll::new();
-    let mut failure = None;
 
     loop {
         tokio::select! {
             Some(device_event) = device_events.next() => {
-                let device_event = match device_event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                };
                 match device_event {
                     AdapterEvent::DeviceAdded(addr) => {
                         if !filter_addr.is_empty() && !filter_addr.contains(&addr) {
@@ -103,13 +84,8 @@ async fn main() -> bluer::Result<()> {
 
                         if with_changes {
                             let device = adapter.device(addr)?;
-                            match device.events_fallible().await {
-                                Ok(events) => all_change_events.push(events.map(move |event| (addr, event))),
-                                Err(error) => {
-                                    failure = Some(error);
-                                    break;
-                                }
-                            }
+                            let change_events = device.events().await?.map(move |evt| (addr, evt));
+                            all_change_events.push(change_events);
                         }
                     }
                     AdapterEvent::DeviceRemoved(addr) => {
@@ -119,25 +95,12 @@ async fn main() -> bluer::Result<()> {
                 }
                 println!();
             }
-            Some((addr, device_event)) = all_change_events.next() => {
-                match device_event {
-                    Ok(DeviceEvent::PropertyChanged(property)) => {
-                        println!("Device changed: {addr}");
-                        println!("    {property:?}");
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
+            Some((addr, DeviceEvent::PropertyChanged(property))) = all_change_events.next() => {
+                println!("Device changed: {addr}");
+                println!("    {property:?}");
             }
             else => break
         }
-    }
-
-    println!("Discovery release: {:?}", device_events.release().await?);
-    if let Some(error) = failure {
-        return Err(error);
     }
 
     Ok(())

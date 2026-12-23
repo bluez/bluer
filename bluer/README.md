@@ -82,16 +82,8 @@ Use `Session::new_with_config` to set event count and byte limits:
 use bluer::{EventLimits, Session, SessionConfig};
 
 # async fn example() -> bluer::Result<()> {
-let session = Session::new_with_config(SessionConfig {
-    event_limits: Some(EventLimits {
-        max_subscriptions: 64,
-        raw_event_count: 256,
-        raw_event_bytes: 1024 * 1024,
-        max_event_bytes: 64 * 1024,
-        subscriber_event_count: 64,
-        subscriber_event_bytes: 256 * 1024,
-    }),
-})
+let limits = EventLimits::new(64, 256, 1024 * 1024, 64 * 1024, 64, 256 * 1024);
+let session = Session::new_with_config(SessionConfig::default().with_event_limits(limits))
 .await?;
 # let _ = session;
 # Ok(())

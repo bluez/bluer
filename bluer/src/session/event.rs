@@ -76,7 +76,6 @@ struct QueueShared {
 
 struct Charge {
     shared: Arc<QueueShared>,
-    count: usize,
     bytes: usize,
     armed: bool,
 }
@@ -84,7 +83,7 @@ struct Charge {
 impl Charge {
     fn release_locked(&mut self, state: &mut QueueState) {
         if self.armed {
-            state.count -= self.count;
+            state.count -= 1;
             state.bytes -= self.bytes;
             self.armed = false;
         }
@@ -206,7 +205,7 @@ impl<T> QueueSender<T> {
 
         state.count += 1;
         state.bytes += bytes;
-        let charge = Charge { shared: shared.clone(), count: 1, bytes, armed: true };
+        let charge = Charge { shared: shared.clone(), bytes, armed: true };
         let item = QueueItem::Value(Retained { value, bytes, charge: Some(charge) });
         match self.tx.try_send(item) {
             Ok(()) => SendOutcome::Accepted,
@@ -457,6 +456,18 @@ fn message_len(message: &Message) -> usize {
     }
 }
 
+fn message_queue(limits: Option<EventLimits>) -> Result<(QueueSender<Message>, QueueReceiver<Message>)> {
+    match limits {
+        Some(limits) => bounded_queue(limits.raw_event_count, limits.raw_event_bytes, limits.max_event_bytes),
+        None => Ok(unbounded_queue()),
+    }
+}
+
+fn enqueue_message(tx: &QueueSender<Message>, message: Message) -> SendOutcome {
+    let bytes = if tx.shared.is_some() { message_len(&message) } else { 0 };
+    tx.try_send(message, bytes)
+}
+
 fn dispatch_message(subscriptions: &mut Subscriptions, message: Message, bytes: usize) {
     if let (Some(object), Some(PropertiesPropertiesChanged { interface_name, changed_properties, .. })) =
         (message.path(), PropertiesPropertiesChanged::from_message(&message))
@@ -506,16 +517,9 @@ impl Event {
             static ref SERVICE_NAME_REF: Option<&'static BusName<'static>> = Some(&SERVICE_NAME_BUS);
         }
 
-        let (msg_tx, mut msg_rx) = match limits {
-            Some(limits) => {
-                bounded_queue(limits.raw_event_count, limits.raw_event_bytes, limits.max_event_bytes)?
-            }
-            None => unbounded_queue(),
-        };
-        let bounded = limits.is_some();
+        let (msg_tx, mut msg_rx) = message_queue(limits)?;
         let handle_msg = move |message: Message| {
-            let bytes = if bounded { message_len(&message) } else { 0 };
-            let _ = msg_tx.try_send(message, bytes);
+            let _ = enqueue_message(&msg_tx, message);
             true
         };
 
@@ -602,6 +606,15 @@ mod tests {
         }
     }
 
+    fn properties_message(path: &str, interface: &str) -> Message {
+        PropertiesPropertiesChanged {
+            interface_name: interface.to_owned(),
+            changed_properties: Default::default(),
+            invalidated_properties: Vec::new(),
+        }
+        .to_emit_message(&path.into())
+    }
+
     fn assert_overflow(error: crate::Error) {
         assert_eq!(error.kind, crate::ErrorKind::EventQueueOverflow);
     }
@@ -650,6 +663,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marshalled_dbus_size_enforces_raw_byte_limit() {
+        let message = properties_message("/test", "first");
+        let bytes = message_len(&message);
+        let mut limits = limits();
+        limits.raw_event_bytes = bytes - 1;
+        limits.max_event_bytes = bytes;
+        let (tx, mut rx) = message_queue(Some(limits)).unwrap();
+
+        assert_eq!(enqueue_message(&tx, message), SendOutcome::Overflow);
+        assert_overflow(rx.next().await.unwrap().unwrap_err());
+    }
+
+    #[tokio::test]
     async fn single_event_limit_rejects_before_raw_retention() {
         let (tx, mut rx) = bounded_queue::<u8>(2, 16, 3).unwrap();
         assert_eq!(tx.try_send(1, 4), SendOutcome::Overflow);
@@ -672,6 +698,41 @@ mod tests {
         assert!(slow.next().await.is_none());
         assert_event(active.next().await.unwrap().unwrap(), "second");
         assert_eq!(subs.active_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn parsed_dbus_message_enforces_subscriber_event_size_limit() {
+        let message = properties_message("/test", "first");
+        let bytes = message_len(&message);
+        let mut limits = limits();
+        limits.subscriber_event_count = 2;
+        limits.subscriber_event_bytes = bytes * 2;
+        limits.max_event_bytes = bytes - 1;
+        let mut subscriptions = Subscriptions::new(Some(limits));
+        let mut receiver = subscriptions.subscribe("/test", false).unwrap();
+
+        dispatch_message(&mut subscriptions, message, bytes);
+
+        assert_overflow(receiver.next().await.unwrap().unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn parsed_dbus_messages_enforce_subscriber_byte_limit() {
+        let first = properties_message("/test", "first");
+        let bytes = message_len(&first);
+        let second = properties_message("/test", "first");
+        let mut limits = limits();
+        limits.subscriber_event_count = 2;
+        limits.subscriber_event_bytes = bytes * 2 - 1;
+        limits.max_event_bytes = bytes;
+        let mut subscriptions = Subscriptions::new(Some(limits));
+        let mut receiver = subscriptions.subscribe("/test", false).unwrap();
+
+        dispatch_message(&mut subscriptions, first, bytes);
+        dispatch_message(&mut subscriptions, second, bytes);
+
+        assert_event(receiver.next().await.unwrap().unwrap(), "first");
+        assert_overflow(receiver.next().await.unwrap().unwrap_err());
     }
 
     #[tokio::test]

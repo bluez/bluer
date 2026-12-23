@@ -143,6 +143,7 @@ pub struct Session {
 
 /// Limits for retained Bluetooth session events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct EventLimits {
     /// Maximum active event subscriptions.
     pub max_subscriptions: usize,
@@ -158,11 +159,37 @@ pub struct EventLimits {
     pub subscriber_event_bytes: usize,
 }
 
+impl EventLimits {
+    /// Create event retention limits.
+    pub const fn new(
+        max_subscriptions: usize, raw_event_count: usize, raw_event_bytes: usize, max_event_bytes: usize,
+        subscriber_event_count: usize, subscriber_event_bytes: usize,
+    ) -> Self {
+        Self {
+            max_subscriptions,
+            raw_event_count,
+            raw_event_bytes,
+            max_event_bytes,
+            subscriber_event_count,
+            subscriber_event_bytes,
+        }
+    }
+}
+
 /// Bluetooth session configuration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct SessionConfig {
     /// Optional event retention limits. The default event dispatcher is unbounded.
     pub event_limits: Option<EventLimits>,
+}
+
+impl SessionConfig {
+    /// Set event retention limits.
+    pub const fn with_event_limits(mut self, event_limits: EventLimits) -> Self {
+        self.event_limits = Some(event_limits);
+        self
+    }
 }
 
 impl Debug for Session {
