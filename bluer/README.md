@@ -72,6 +72,40 @@ To use BlueR as a library, run the following command in your project directory:
 
 This will add the latest version of BlueR with all features enabled as a dependency to your `Cargo.toml`.
 
+Bounded event handling and cleanup
+----------------------------------
+
+`Session::new()` keeps the unbounded event dispatcher for compatibility.
+Use `Session::new_with_config` to set event count and byte limits:
+
+```rust,no_run
+use bluer::{EventLimits, Session, SessionConfig};
+
+# async fn example() -> bluer::Result<()> {
+let session = Session::new_with_config(SessionConfig {
+    event_limits: Some(EventLimits {
+        max_subscriptions: 64,
+        raw_event_count: 256,
+        raw_event_bytes: 1024 * 1024,
+        max_event_bytes: 64 * 1024,
+        subscriber_event_count: 64,
+        subscriber_event_bytes: 256 * 1024,
+    }),
+})
+.await?;
+# let _ = session;
+# Ok(())
+# }
+```
+
+Use `Session::events_fallible`, `Adapter::events_fallible`, and
+`Device::events_fallible` to receive a terminal queue-overflow error. Legacy
+event streams use the same limits and end when an overflow occurs.
+
+`Adapter::discover_devices_managed` returns a fallible discovery stream with an
+explicit `release` method. `AdvertisementHandle::unregister` waits for confirmed
+advertisement removal. The existing drop-based APIs remain available.
+
 Crate features
 --------------
 The following crate features are available.

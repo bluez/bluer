@@ -1,16 +1,23 @@
 //! Perform a Bluetooth LE advertisement.
 
 use bluer::adv::Advertisement;
-use std::time::Duration;
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    time::sleep,
-};
+use bluer::{EventLimits, SessionConfig};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> bluer::Result<()> {
     env_logger::init();
-    let session = bluer::Session::new().await?;
+    let session = bluer::Session::new_with_config(SessionConfig {
+        event_limits: Some(EventLimits {
+            max_subscriptions: 64,
+            raw_event_count: 256,
+            raw_event_bytes: 1024 * 1024,
+            max_event_bytes: 64 * 1024,
+            subscriber_event_count: 64,
+            subscriber_event_bytes: 256 * 1024,
+        }),
+    })
+    .await?;
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
 
@@ -31,8 +38,7 @@ async fn main() -> bluer::Result<()> {
     let _ = lines.next_line().await;
 
     println!("Removing advertisement");
-    drop(handle);
-    sleep(Duration::from_secs(1)).await;
+    println!("Removal result: {:?}", handle.unregister().await?);
 
     Ok(())
 }
