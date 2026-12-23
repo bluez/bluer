@@ -5,21 +5,57 @@ use dbus::{
     nonblock::Proxy,
 };
 use dbus_crossroads::{Crossroads, IfaceBuilder, IfaceToken};
-use futures::channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    sync::Arc,
+    future::Future,
+    ops::Deref,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use strum::{Display, EnumString};
+use tokio::sync::{mpsc, oneshot, Notify};
 use uuid::Uuid;
 
-use crate::{read_dict, Adapter, Result, SessionInner, SERVICE_NAME, TIMEOUT};
+use crate::{method_call, read_dict, Adapter, DbusResult, Error, Result, SessionInner, SERVICE_NAME, TIMEOUT};
 
 pub(crate) const MANAGER_INTERFACE: &str = "org.bluez.LEAdvertisingManager1";
 pub(crate) const ADVERTISEMENT_INTERFACE: &str = "org.bluez.LEAdvertisement1";
 pub(crate) const ADVERTISEMENT_PREFIX: &str = publish_path!("advertising/");
+
+/// Confirmed reason that a Bluetooth LE advertisement was removed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdvertisementRemoval {
+    /// The daemon acknowledged `UnregisterAdvertisement`.
+    Unregistered,
+    /// The daemon called `LEAdvertisement1.Release`.
+    ReleasedByDaemon,
+}
+
+pub(crate) struct RegisteredAdvertisement {
+    advertisement: Advertisement,
+    bluez_owner: String,
+    release_tx: mpsc::Sender<()>,
+}
+
+impl RegisteredAdvertisement {
+    fn accept_release(&self, sender: Option<&str>) -> DbusResult<()> {
+        if sender != Some(self.bluez_owner.as_str()) {
+            return Err(dbus::MethodErr::failed("Release sender is not the registered Bluetooth daemon"));
+        }
+        let _ = self.release_tx.try_send(());
+        Ok(())
+    }
+}
+
+impl Deref for RegisteredAdvertisement {
+    type Target = Advertisement;
+
+    fn deref(&self) -> &Self::Target {
+        &self.advertisement
+    }
+}
 
 /// Determines the type of advertising packet requested.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, Display, EnumString)]
@@ -236,9 +272,99 @@ pub struct Advertisement {
     pub _non_exhaustive: (),
 }
 
+struct Removal {
+    trigger_tx: Mutex<Option<oneshot::Sender<()>>>,
+    result: Mutex<Option<Result<AdvertisementRemoval>>>,
+    completed: Notify,
+}
+
+impl Removal {
+    fn new() -> (Arc<Self>, oneshot::Receiver<()>) {
+        let (trigger_tx, trigger_rx) = oneshot::channel();
+        (
+            Arc::new(Self {
+                trigger_tx: Mutex::new(Some(trigger_tx)),
+                result: Mutex::new(None),
+                completed: Notify::new(),
+            }),
+            trigger_rx,
+        )
+    }
+
+    fn trigger(&self) {
+        if let Some(trigger_tx) = self.trigger_tx.lock().unwrap().take() {
+            let _ = trigger_tx.send(());
+        }
+    }
+
+    fn complete(&self, result: Result<AdvertisementRemoval>) {
+        self.trigger_tx.lock().unwrap().take();
+        *self.result.lock().unwrap() = Some(result);
+        self.completed.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<AdvertisementRemoval> {
+        loop {
+            let completed = self.completed.notified();
+            if let Some(result) = self.result.lock().unwrap().clone() {
+                return result;
+            }
+            completed.await;
+        }
+    }
+}
+
+fn start_removal<U, UF, R, RF>(
+    mut release_rx: mpsc::Receiver<()>, unregister: U, remove_export: R,
+) -> Arc<Removal>
+where
+    U: FnOnce() -> UF + Send + 'static,
+    UF: Future<Output = Result<()>> + Send + 'static,
+    R: FnOnce() -> RF + Send + 'static,
+    RF: Future<Output = ()> + Send + 'static,
+{
+    let (removal, trigger_rx) = Removal::new();
+    let task_removal = removal.clone();
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            Some(()) = release_rx.recv() => Ok(AdvertisementRemoval::ReleasedByDaemon),
+            _ = trigger_rx => unregister().await.map(|()| AdvertisementRemoval::Unregistered),
+        };
+        if result.is_ok() {
+            remove_export().await;
+        }
+        task_removal.complete(result);
+    });
+    removal
+}
+
+async fn register_or_remove_export<F, R, RF>(registration: F, remove_export: R) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+    R: FnOnce() -> RF,
+    RF: Future<Output = ()>,
+{
+    match registration.await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            remove_export().await;
+            Err(error)
+        }
+    }
+}
+
 impl Advertisement {
-    pub(crate) fn register_interface(cr: &mut Crossroads) -> IfaceToken<Self> {
-        cr.register(ADVERTISEMENT_INTERFACE, |ib: &mut IfaceBuilder<Self>| {
+    pub(crate) fn register_interface(cr: &mut Crossroads) -> IfaceToken<Arc<RegisteredAdvertisement>> {
+        cr.register(ADVERTISEMENT_INTERFACE, |ib: &mut IfaceBuilder<Arc<RegisteredAdvertisement>>| {
+            ib.method_with_cr_async("Release", (), (), |ctx, cr, ()| {
+                let sender = ctx.message().sender().map(|sender| sender.to_string());
+                method_call(ctx, cr, move |registered: Arc<RegisteredAdvertisement>| async move {
+                    registered.accept_release(sender.as_deref())?;
+                    Ok(())
+                })
+            });
+
             cr_property!(ib, "Type", la => {
                 Some(la.advertisement_type.to_string())
             });
@@ -297,34 +423,63 @@ impl Advertisement {
         self, inner: Arc<SessionInner>, adapter_name: Arc<String>,
     ) -> Result<AdvertisementHandle> {
         let name = dbus::Path::new(format!("{}{}", ADVERTISEMENT_PREFIX, Uuid::new_v4().as_simple())).unwrap();
+        let dbus_proxy =
+            Proxy::new("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT, inner.connection.clone());
+        let (bluez_owner,): (String,) =
+            dbus_proxy.method_call("org.freedesktop.DBus", "GetNameOwner", (SERVICE_NAME,)).await?;
+        let (release_tx, release_rx) = mpsc::channel(1);
+        let registered = Arc::new(RegisteredAdvertisement {
+            advertisement: self,
+            bluez_owner: bluez_owner.clone(),
+            release_tx,
+        });
         log::trace!("Publishing advertisement at {}", &name);
 
         {
             let mut cr = inner.crossroads.lock().await;
-            cr.insert(name.clone(), &[inner.le_advertisment_token], self);
+            cr.insert(name.clone(), &[inner.le_advertisment_token], registered);
         }
 
         log::trace!("Registering advertisement at {}", &name);
         let proxy =
-            Proxy::new(SERVICE_NAME, Adapter::dbus_path(&adapter_name)?, TIMEOUT, inner.connection.clone());
-        let () =
-            proxy.method_call(MANAGER_INTERFACE, "RegisterAdvertisement", (name.clone(), PropMap::new())).await?;
+            Proxy::new(bluez_owner, Adapter::dbus_path(&adapter_name)?, TIMEOUT, inner.connection.clone());
+        let failed_inner = inner.clone();
+        let failed_name = name.clone();
+        register_or_remove_export(
+            async {
+                let (): () = proxy
+                    .method_call(MANAGER_INTERFACE, "RegisterAdvertisement", (name.clone(), PropMap::new()))
+                    .await
+                    .map_err(Error::from)?;
+                Ok(())
+            },
+            move || async move {
+                let mut cr = failed_inner.crossroads.lock().await;
+                let _: Option<Arc<RegisteredAdvertisement>> = cr.remove(&failed_name);
+            },
+        )
+        .await?;
 
-        let (drop_tx, drop_rx) = oneshot::channel();
         let unreg_name = name.clone();
-        tokio::spawn(async move {
-            let _ = drop_rx.await;
+        let remove_name = name.clone();
+        let removal = start_removal(
+            release_rx,
+            move || async move {
+                log::trace!("Unregistering advertisement at {}", &unreg_name);
+                let (): () = proxy
+                    .method_call(MANAGER_INTERFACE, "UnregisterAdvertisement", (unreg_name,))
+                    .await
+                    .map_err(Error::from)?;
+                Ok(())
+            },
+            move || async move {
+                log::trace!("Unpublishing advertisement at {}", &remove_name);
+                let mut cr = inner.crossroads.lock().await;
+                let _: Option<Arc<RegisteredAdvertisement>> = cr.remove(&remove_name);
+            },
+        );
 
-            log::trace!("Unregistering advertisement at {}", &unreg_name);
-            let _: std::result::Result<(), dbus::Error> =
-                proxy.method_call(MANAGER_INTERFACE, "UnregisterAdvertisement", (unreg_name.clone(),)).await;
-
-            log::trace!("Unpublishing advertisement at {}", &unreg_name);
-            let mut cr = inner.crossroads.lock().await;
-            let _: Option<Self> = cr.remove(&unreg_name);
-        });
-
-        Ok(AdvertisementHandle { name, _drop_tx: drop_tx })
+        Ok(AdvertisementHandle { name, removal })
     }
 }
 
@@ -334,17 +489,190 @@ impl Advertisement {
 #[must_use = "AdvertisementHandle must be held for advertisement to be broadcasted"]
 pub struct AdvertisementHandle {
     name: dbus::Path<'static>,
-    _drop_tx: oneshot::Sender<()>,
+    removal: Arc<Removal>,
 }
 
 impl Drop for AdvertisementHandle {
     fn drop(&mut self) {
-        // required for drop order
+        self.removal.trigger();
+    }
+}
+
+impl AdvertisementHandle {
+    /// Unregister the advertisement and wait for confirmed removal.
+    pub async fn unregister(&self) -> Result<AdvertisementRemoval> {
+        self.removal.trigger();
+        self.removal.wait().await
+    }
+
+    /// Wait for confirmed removal without starting unregistration.
+    pub async fn wait_removed(&self) -> Result<AdvertisementRemoval> {
+        self.removal.wait().await
     }
 }
 
 impl fmt::Debug for AdvertisementHandle {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "AdvertisementHandle {{ {} }}", &self.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::{mpsc, Notify};
+
+    fn path() -> dbus::Path<'static> {
+        format!("{ADVERTISEMENT_PREFIX}test").into()
+    }
+
+    fn test_handle(
+        unregister_result: Result<()>,
+    ) -> (AdvertisementHandle, Arc<Removal>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exported = Arc::new(AtomicBool::new(true));
+        let (_release_tx, release_rx) = mpsc::channel(1);
+        let calls_for_task = calls.clone();
+        let exported_for_task = exported.clone();
+        let removal = start_removal(
+            release_rx,
+            move || async move {
+                calls_for_task.fetch_add(1, Ordering::SeqCst);
+                unregister_result
+            },
+            move || async move {
+                exported_for_task.store(false, Ordering::SeqCst);
+            },
+        );
+        (AdvertisementHandle { name: path(), removal: removal.clone() }, removal, calls, exported)
+    }
+
+    #[tokio::test]
+    async fn explicit_unregister_sends_one_request_and_returns_unregistered() {
+        let (handle, _, calls, exported) = test_handle(Ok(()));
+
+        assert_eq!(handle.unregister().await.unwrap(), AdvertisementRemoval::Unregistered);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!exported.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancelled_unregister_can_rejoin_without_second_request() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exported = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let (_release_tx, release_rx) = mpsc::channel(1);
+        let calls_for_task = calls.clone();
+        let started_for_task = started.clone();
+        let finish_for_task = finish.clone();
+        let exported_for_task = exported.clone();
+        let removal = start_removal(
+            release_rx,
+            move || async move {
+                calls_for_task.fetch_add(1, Ordering::SeqCst);
+                started_for_task.notify_one();
+                finish_for_task.notified().await;
+                Ok(())
+            },
+            move || async move {
+                exported_for_task.store(false, Ordering::SeqCst);
+            },
+        );
+        let handle = AdvertisementHandle { name: path(), removal };
+
+        let mut unregister = Box::pin(handle.unregister());
+        tokio::select! {
+            _ = &mut unregister => panic!("unregister completed before the injected operation"),
+            _ = started.notified() => {}
+        }
+        drop(unregister);
+        finish.notify_one();
+
+        assert_eq!(handle.wait_removed().await.unwrap(), AdvertisementRemoval::Unregistered);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn later_unregister_returns_the_sticky_result() {
+        let (handle, _, calls, _) = test_handle(Ok(()));
+
+        assert_eq!(handle.unregister().await.unwrap(), AdvertisementRemoval::Unregistered);
+        assert_eq!(handle.unregister().await.unwrap(), AdvertisementRemoval::Unregistered);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn authenticated_release_returns_released_by_daemon() {
+        let exported = Arc::new(AtomicBool::new(true));
+        let (release_tx, release_rx) = mpsc::channel(1);
+        let exported_for_task = exported.clone();
+        let removal = start_removal(
+            release_rx,
+            || async { futures::future::pending::<Result<()>>().await },
+            move || async move {
+                exported_for_task.store(false, Ordering::SeqCst);
+            },
+        );
+        let registered = RegisteredAdvertisement {
+            advertisement: Advertisement::default(),
+            bluez_owner: ":1.42".to_owned(),
+            release_tx,
+        };
+
+        registered.accept_release(Some(":1.42")).unwrap();
+
+        assert_eq!(removal.wait().await.unwrap(), AdvertisementRemoval::ReleasedByDaemon);
+        assert!(!exported.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn release_from_another_bus_owner_is_rejected() {
+        let (release_tx, mut release_rx) = mpsc::channel(1);
+        let registered = RegisteredAdvertisement {
+            advertisement: Advertisement::default(),
+            bluez_owner: ":1.42".to_owned(),
+            release_tx,
+        };
+
+        assert!(registered.accept_release(Some(":1.99")).is_err());
+        assert!(release_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn registration_failure_removes_the_exported_object() {
+        let exported = Arc::new(AtomicBool::new(true));
+        let exported_for_cleanup = exported.clone();
+
+        let result =
+            register_or_remove_export(async { Err(Error::new(ErrorKind::Failed)) }, move || async move {
+                exported_for_cleanup.store(false, Ordering::SeqCst);
+            })
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Failed);
+        assert!(!exported.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_unregister_retains_export_until_session_close() {
+        let (handle, _, calls, exported) = test_handle(Err(Error::new(ErrorKind::Failed)));
+
+        assert_eq!(handle.unregister().await.unwrap_err().kind, ErrorKind::Failed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(exported.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn drop_triggers_one_best_effort_unregister() {
+        let (handle, removal, calls, exported) = test_handle(Ok(()));
+
+        drop(handle);
+
+        assert_eq!(removal.wait().await.unwrap(), AdvertisementRemoval::Unregistered);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!exported.load(Ordering::SeqCst));
     }
 }
