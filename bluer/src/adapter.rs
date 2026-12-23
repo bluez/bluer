@@ -6,17 +6,19 @@ use dbus::{
     Path,
 };
 use futures::{
-    future,
+    future::{self, BoxFuture},
     stream::{self, SelectAll},
     Stream, StreamExt,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{Debug, Formatter},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex},
+    task::{Context, Poll},
 };
 use strum::{Display, EnumString};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -28,7 +30,7 @@ use crate::{
     gatt, legacy_stream,
     monitor::MonitorManager,
     Address, AddressType, Error, ErrorKind, Event, EventReceiver, InternalErrorKind, Modalias, Result,
-    SessionInner, SingleSessionToken, SERVICE_NAME, TIMEOUT,
+    SessionInner, SERVICE_NAME, TIMEOUT,
 };
 
 pub(crate) const INTERFACE: &str = "org.bluez.Adapter1";
@@ -37,6 +39,170 @@ pub(crate) const PREFIX: &str = "/org/bluez/";
 
 /// Default adapter name.
 pub(crate) const DEFAULT_NAME: &str = "hci0";
+
+/// Result of releasing one managed discovery lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DiscoveryRelease {
+    /// Other discovery leases remain active.
+    LeaseReleased,
+    /// The final lease stopped discovery.
+    DiscoveryStopped,
+}
+
+type StopDiscovery = Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+struct ReleaseCompletion {
+    result: StdMutex<Option<Result<DiscoveryRelease>>>,
+    completed: Notify,
+}
+
+impl ReleaseCompletion {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { result: StdMutex::new(None), completed: Notify::new() })
+    }
+
+    fn complete(&self, result: Result<DiscoveryRelease>) {
+        *self.result.lock().unwrap() = Some(result);
+        self.completed.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<DiscoveryRelease> {
+        loop {
+            let completed = self.completed.notified();
+            if let Some(result) = self.result.lock().unwrap().clone() {
+                return result;
+            }
+            completed.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryStateInner {
+    leases: HashSet<u64>,
+    next_lease: u64,
+    poisoned: Option<Error>,
+}
+
+pub(crate) struct DiscoveryState {
+    inner: tokio::sync::Mutex<DiscoveryStateInner>,
+    stop: StopDiscovery,
+}
+
+impl DiscoveryState {
+    fn new(stop: StopDiscovery) -> Self {
+        Self { inner: tokio::sync::Mutex::new(DiscoveryStateInner::default()), stop }
+    }
+
+    async fn acquire<F>(self: &Arc<Self>, start: F) -> Result<DiscoveryLease>
+    where
+        F: std::future::Future<Output = Result<()>>,
+    {
+        let mut inner = self.inner.lock().await;
+        if let Some(error) = &inner.poisoned {
+            return Err(error.clone());
+        }
+        if inner.leases.is_empty() {
+            start.await?;
+        }
+        let id = inner.next_lease;
+        inner.next_lease = inner.next_lease.checked_add(1).ok_or_else(|| Error::new(ErrorKind::Failed))?;
+        inner.leases.insert(id);
+        let completion = ReleaseCompletion::new();
+        let (release_tx, release_rx) = oneshot::channel();
+        let state = self.clone();
+        let task_completion = completion.clone();
+        tokio::spawn(async move {
+            let _ = release_rx.await;
+            state.release_lease(id, task_completion).await;
+        });
+        Ok(DiscoveryLease { id, release_tx: Some(release_tx), completion })
+    }
+
+    async fn release_lease(&self, id: u64, completion: Arc<ReleaseCompletion>) {
+        let mut inner = self.inner.lock().await;
+        if !inner.leases.remove(&id) {
+            return;
+        }
+        if !inner.leases.is_empty() {
+            drop(inner);
+            completion.complete(Ok(DiscoveryRelease::LeaseReleased));
+            return;
+        }
+
+        match (self.stop)().await {
+            Ok(()) => {
+                drop(inner);
+                completion.complete(Ok(DiscoveryRelease::DiscoveryStopped));
+            }
+            Err(error) => {
+                inner.poisoned = Some(error.clone());
+                drop(inner);
+                completion.complete(Err(error));
+            }
+        }
+    }
+
+    async fn is_active(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.poisoned.is_some() || !inner.leases.is_empty()
+    }
+}
+
+struct DiscoveryLease {
+    id: u64,
+    release_tx: Option<oneshot::Sender<()>>,
+    completion: Arc<ReleaseCompletion>,
+}
+
+impl Debug for DiscoveryLease {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("DiscoveryLease").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl DiscoveryLease {
+    fn request_release(&mut self) {
+        if let Some(release_tx) = self.release_tx.take() {
+            let _ = release_tx.send(());
+        }
+    }
+
+    async fn release(&mut self) -> Result<DiscoveryRelease> {
+        self.request_release();
+        self.completion.wait().await
+    }
+}
+
+impl Drop for DiscoveryLease {
+    fn drop(&mut self) {
+        self.request_release();
+    }
+}
+
+/// Fallible device discovery stream with explicit release.
+pub struct ManagedDiscovery {
+    events: futures::stream::BoxStream<'static, Result<AdapterEvent>>,
+    lease: DiscoveryLease,
+}
+
+impl Unpin for ManagedDiscovery {}
+
+impl Stream for ManagedDiscovery {
+    type Item = Result<AdapterEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().events.as_mut().poll_next(cx)
+    }
+}
+
+impl ManagedDiscovery {
+    /// Release this discovery lease and wait for any required final stop.
+    pub async fn release(&mut self) -> Result<DiscoveryRelease> {
+        self.lease.release().await
+    }
+}
 
 fn map_adapter_events(
     name: Arc<String>, events: EventReceiver,
@@ -64,6 +230,19 @@ fn map_adapter_events(
             Err(error) => stream::once(async move { Err(error) }).boxed(),
         })
         .boxed()
+}
+
+fn discovery_events<S>(
+    known: Vec<Address>, events: S,
+) -> futures::stream::BoxStream<'static, Result<AdapterEvent>>
+where
+    S: Stream<Item = Result<AdapterEvent>> + Send + 'static,
+{
+    let change_events = events.take_while(|event| {
+        future::ready(!matches!(event, Ok(AdapterEvent::PropertyChanged(AdapterProperty::Discovering(false)))))
+    });
+    let known_events = stream::iter(known).map(|address| Ok(AdapterEvent::DeviceAdded(address)));
+    known_events.chain(change_events).boxed()
 }
 
 /// Interface to a Bluetooth adapter.
@@ -170,8 +349,11 @@ impl Adapter {
     /// The discovery filter can only be changed when no device discovery is currently active.
     /// Otherwise a [DiscoveryActive error](ErrorKind::DiscoveryActive) will be returned.
     pub async fn set_discovery_filter(&self, discovery_filter: DiscoveryFilter) -> Result<()> {
-        if self.inner.is_single_session_active(&self.dbus_path).await {
-            return Err(Error::new(ErrorKind::DiscoveryActive));
+        let state = self.inner.adapter_discovery_state.lock().await.get(self.name()).cloned();
+        if let Some(state) = state {
+            if state.is_active().await {
+                return Err(Error::new(ErrorKind::DiscoveryActive));
+            }
         }
 
         self.inner.adapter_discovery_filter.lock().await.insert(self.name().to_string(), discovery_filter);
@@ -196,24 +378,40 @@ impl Adapter {
     ///
     /// The discovery filter can be configured using [set_discovery_filter](Self::set_discovery_filter).
     pub async fn discover_devices(&self) -> Result<impl Stream<Item = AdapterEvent>> {
-        let token = self.discovery_session().await?;
-        let change_events = self
-            .events()
-            .await?
-            .map(move |evt| {
-                let _token = &token;
-                evt
+        let discovery = self.discover_devices_managed().await?;
+        Ok(legacy_stream(discovery))
+    }
+
+    /// Start device discovery with fallible events and explicit release.
+    pub async fn discover_devices_managed(&self) -> Result<ManagedDiscovery> {
+        let dbus_path = self.dbus_path.clone();
+        let connection = self.inner.connection.clone();
+        let stop: StopDiscovery = Arc::new(move || {
+            let dbus_path = dbus_path.clone();
+            let connection = connection.clone();
+            Box::pin(async move {
+                log::trace!("{}: {}.StopDiscovery ()", &dbus_path, SERVICE_NAME);
+                let proxy = Proxy::new(SERVICE_NAME, dbus_path.clone(), TIMEOUT, connection);
+                let result = proxy.method_call(INTERFACE, "StopDiscovery", ()).await.map_err(Error::from);
+                log::trace!("{}: {}.StopDiscovery () -> {:?}", &dbus_path, SERVICE_NAME, &result);
+                result
             })
-            .take_while(|evt| {
-                future::ready(!matches!(evt, AdapterEvent::PropertyChanged(AdapterProperty::Discovering(false))))
-            });
-
+        });
+        let state = {
+            let mut states = self.inner.adapter_discovery_state.lock().await;
+            states.entry(self.name().to_owned()).or_insert_with(|| Arc::new(DiscoveryState::new(stop))).clone()
+        };
+        let lease = state
+            .acquire(async {
+                let (): () =
+                    self.call_method("SetDiscoveryFilter", (self.discovery_filter().await.into_dict(),)).await?;
+                let (): () = self.call_method("StartDiscovery", ()).await?;
+                Ok(())
+            })
+            .await?;
+        let events = self.events_fallible().await?;
         let known = self.device_addresses().await?;
-        let known_events = stream::iter(known).map(AdapterEvent::DeviceAdded);
-
-        let all_events = known_events.chain(change_events);
-
-        Ok(all_events)
+        Ok(ManagedDiscovery { events: discovery_events(known, events), lease })
     }
 
     /// This method starts the device discovery session and notifies of device property changes.
@@ -265,32 +463,6 @@ impl Adapter {
         });
 
         Ok(ReceiverStream::new(rx))
-    }
-
-    async fn discovery_session(&self) -> Result<SingleSessionToken> {
-        let dbus_path = self.dbus_path.clone();
-        let connection = self.inner.connection.clone();
-        let token = self
-            .inner
-            .single_session(
-                &self.dbus_path,
-                async move {
-                    let () = self
-                        .call_method("SetDiscoveryFilter", (self.discovery_filter().await.into_dict(),))
-                        .await?;
-                    let () = self.call_method("StartDiscovery", ()).await?;
-                    Ok(())
-                },
-                async move {
-                    log::trace!("{}: {}.StopDiscovery ()", &dbus_path, SERVICE_NAME);
-                    let proxy = Proxy::new(SERVICE_NAME, &dbus_path, TIMEOUT, &*connection);
-                    let result: std::result::Result<(), dbus::Error> =
-                        proxy.method_call(INTERFACE, "StopDiscovery", ()).await;
-                    log::trace!("{}: {}.StopDiscovery () -> {:?}", &dbus_path, SERVICE_NAME, &result);
-                },
-            )
-            .await?;
-        Ok(token)
     }
 
     dbus_interface!();
@@ -860,5 +1032,174 @@ impl DiscoveryFilter {
             hm.insert("Pattern", Variant(Box::new(pattern)));
         }
         hm
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::session::event::test_receiver;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn state_with_stop(result: Result<()>, calls: Arc<AtomicUsize>) -> Arc<DiscoveryState> {
+        let stop: StopDiscovery = Arc::new(move || {
+            let result = result.clone();
+            let calls = calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                result
+            })
+        });
+        Arc::new(DiscoveryState::new(stop))
+    }
+
+    async fn lease(state: &Arc<DiscoveryState>, starts: Arc<AtomicUsize>) -> DiscoveryLease {
+        state
+            .acquire(async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nonfinal_release_does_not_stop_discovery() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops.clone());
+        let mut first = lease(&state, starts.clone()).await;
+        let mut second = lease(&state, starts.clone()).await;
+
+        assert_eq!(first.release().await.unwrap(), DiscoveryRelease::LeaseReleased);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(second.release().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+    }
+
+    #[tokio::test]
+    async fn serialized_final_release_sends_one_stop_request() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops.clone());
+        let mut first = lease(&state, starts.clone()).await;
+        let mut second = lease(&state, starts).await;
+
+        let (first_result, second_result) = tokio::join!(first.release(), second.release());
+        let results = [first_result.unwrap(), second_result.unwrap()];
+
+        assert!(results.contains(&DiscoveryRelease::LeaseReleased));
+        assert!(results.contains(&DiscoveryRelease::DiscoveryStopped));
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_final_release_can_rejoin_without_second_request() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let stops_for_task = stops.clone();
+        let started_for_task = started.clone();
+        let finish_for_task = finish.clone();
+        let stop: StopDiscovery = Arc::new(move || {
+            let stops = stops_for_task.clone();
+            let started = started_for_task.clone();
+            let finish = finish_for_task.clone();
+            Box::pin(async move {
+                stops.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                finish.notified().await;
+                Ok(())
+            })
+        });
+        let state = Arc::new(DiscoveryState::new(stop));
+        let mut lease = lease(&state, starts).await;
+
+        let mut release = Box::pin(lease.release());
+        tokio::select! {
+            _ = &mut release => panic!("release completed before the injected stop"),
+            _ = started.notified() => {}
+        }
+        drop(release);
+        finish.notify_one();
+
+        assert_eq!(lease.release().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn drop_requests_best_effort_release_once() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops.clone());
+        let lease = lease(&state, starts).await;
+        let completion = lease.completion.clone();
+
+        drop(lease);
+
+        assert_eq!(completion.wait().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_final_stop_poisons_adapter_discovery_state() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Err(Error::new(ErrorKind::Failed)), stops.clone());
+        let mut first = lease(&state, starts.clone()).await;
+
+        assert_eq!(first.release().await.unwrap_err().kind, ErrorKind::Failed);
+        let next = state
+            .acquire(async {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert_eq!(next.unwrap_err().kind, ErrorKind::Failed);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    fn device_event(address: &str) -> Event {
+        Event::ObjectAdded {
+            object: format!("/org/bluez/hci0/dev_{}", address.replace(':', "_")).into(),
+            interfaces: HashSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_discovery_returns_events_then_ordered_overflow() {
+        let known: Address = "00:11:22:33:44:55".parse().unwrap();
+        let discovered: Address = "66:77:88:99:AA:BB".parse().unwrap();
+        let receiver =
+            test_receiver(1, vec![device_event("66:77:88:99:AA:BB"), device_event("CC:DD:EE:FF:00:11")]);
+        let mapped = map_adapter_events(Arc::new("hci0".to_owned()), receiver);
+        let mut events = discovery_events(vec![known], mapped);
+
+        assert!(
+            matches!(events.next().await.unwrap().unwrap(), AdapterEvent::DeviceAdded(address) if address == known)
+        );
+        assert!(
+            matches!(events.next().await.unwrap().unwrap(), AdapterEvent::DeviceAdded(address) if address == discovered)
+        );
+        assert_eq!(events.next().await.unwrap().unwrap_err().kind, ErrorKind::EventQueueOverflow);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_discovery_ends_at_overflow() {
+        let discovered: Address = "66:77:88:99:AA:BB".parse().unwrap();
+        let receiver =
+            test_receiver(1, vec![device_event("66:77:88:99:AA:BB"), device_event("CC:DD:EE:FF:00:11")]);
+        let mapped = map_adapter_events(Arc::new("hci0".to_owned()), receiver);
+        let mut events = legacy_stream(discovery_events(Vec::new(), mapped));
+
+        assert!(
+            matches!(events.next().await.unwrap(), AdapterEvent::DeviceAdded(address) if address == discovered)
+        );
+        assert!(events.next().await.is_none());
     }
 }

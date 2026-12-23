@@ -66,6 +66,7 @@ pub(crate) struct SessionInner {
     pub event_sub_tx: mpsc::Sender<SubscriptionReq>,
     dbus_task: JoinHandle<connection::IOResourceError>,
     pub adapter_discovery_filter: Mutex<HashMap<String, DiscoveryFilter>>,
+    pub adapter_discovery_state: Mutex<HashMap<String, Arc<adapter::DiscoveryState>>>,
 }
 
 impl SessionInner {
@@ -107,24 +108,6 @@ impl SessionInner {
         });
 
         Ok(SingleSessionToken(term_tx))
-    }
-
-    pub async fn is_single_session_active(&self, path: &dbus::Path<'static>) -> bool {
-        let mut single_sessions = self.single_sessions.lock().await;
-
-        if let Some((term_tx_weak, termed_rx)) = single_sessions.get_mut(path) {
-            match term_tx_weak.upgrade() {
-                Some(_) => true,
-                None => {
-                    log::trace!("Waiting for termination of previous single session for {}", &path);
-                    let _ = termed_rx.await;
-                    single_sessions.remove(path);
-                    false
-                }
-            }
-        } else {
-            false
-        }
     }
 
     pub(crate) async fn events(&self, path: dbus::Path<'static>, child_objects: bool) -> Result<EventReceiver> {
@@ -334,6 +317,7 @@ impl Session {
             event_sub_tx,
             dbus_task,
             adapter_discovery_filter: Mutex::new(HashMap::new()),
+            adapter_discovery_state: Mutex::new(HashMap::new()),
         });
 
         let mc_callback = connection.add_match(MatchRule::new_method_call()).await?;
