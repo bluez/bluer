@@ -329,7 +329,21 @@ where
         let result = tokio::select! {
             biased;
             Some(()) = release_rx.recv() => Ok(AdvertisementRemoval::ReleasedByDaemon),
-            _ = trigger_rx => unregister().await.map(|()| AdvertisementRemoval::Unregistered),
+            _ = trigger_rx => {
+                let unregister = unregister();
+                tokio::pin!(unregister);
+                tokio::select! {
+                    biased;
+                    Some(()) = release_rx.recv() => Ok(AdvertisementRemoval::ReleasedByDaemon),
+                    result = &mut unregister => match result {
+                        Ok(()) => Ok(AdvertisementRemoval::Unregistered),
+                        Err(_) if release_rx.try_recv().is_ok() => {
+                            Ok(AdvertisementRemoval::ReleasedByDaemon)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            },
         };
         if result.is_ok() {
             remove_export().await;
@@ -500,12 +514,17 @@ impl Drop for AdvertisementHandle {
 
 impl AdvertisementHandle {
     /// Unregister the advertisement and wait for confirmed removal.
+    ///
+    /// The operation continues if this future is cancelled. Later calls to
+    /// [`unregister`](Self::unregister) or [`wait_removed`](Self::wait_removed)
+    /// return the stored result.
     pub async fn unregister(&self) -> Result<AdvertisementRemoval> {
         self.removal.trigger();
         self.removal.wait().await
     }
 
-    /// Wait for confirmed removal without starting unregistration.
+    /// Wait for confirmed removal without starting unregistration. This method
+    /// returns the stored result after removal completes.
     pub async fn wait_removed(&self) -> Result<AdvertisementRemoval> {
         self.removal.wait().await
     }
@@ -626,6 +645,31 @@ mod tests {
 
         assert_eq!(removal.wait().await.unwrap(), AdvertisementRemoval::ReleasedByDaemon);
         assert!(!exported.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn release_during_unregister_overrides_later_failure() {
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let (release_tx, release_rx) = mpsc::channel(1);
+        let started_for_task = started.clone();
+        let finish_for_task = finish.clone();
+        let removal = start_removal(
+            release_rx,
+            move || async move {
+                started_for_task.notify_one();
+                finish_for_task.notified().await;
+                Err(Error::new(ErrorKind::Failed))
+            },
+            || async {},
+        );
+
+        removal.trigger();
+        started.notified().await;
+        release_tx.send(()).await.unwrap();
+        finish.notify_one();
+
+        assert_eq!(removal.wait().await.unwrap(), AdvertisementRemoval::ReleasedByDaemon);
     }
 
     #[tokio::test]

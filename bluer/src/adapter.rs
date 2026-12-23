@@ -198,8 +198,13 @@ impl Stream for ManagedDiscovery {
 }
 
 impl ManagedDiscovery {
-    /// Release this discovery lease and wait for any required final stop.
+    /// End this event stream, release its discovery lease, and wait for any required final stop.
+    ///
+    /// The release continues if this future is cancelled. A later call returns
+    /// the stored result. If the final stop fails, later managed discovery
+    /// attempts on this session return the same error.
     pub async fn release(&mut self) -> Result<DiscoveryRelease> {
+        self.events = stream::empty().boxed();
         self.lease.release().await
     }
 }
@@ -384,6 +389,8 @@ impl Adapter {
 
     /// Start device discovery with fallible events and explicit release.
     pub async fn discover_devices_managed(&self) -> Result<ManagedDiscovery> {
+        let events = self.events_fallible().await?;
+        let known = self.device_addresses().await?;
         let dbus_path = self.dbus_path.clone();
         let connection = self.inner.connection.clone();
         let stop: StopDiscovery = Arc::new(move || {
@@ -409,8 +416,6 @@ impl Adapter {
                 Ok(())
             })
             .await?;
-        let events = self.events_fallible().await?;
-        let known = self.device_addresses().await?;
         Ok(ManagedDiscovery { events: discovery_events(known, events), lease })
     }
 
@@ -1161,6 +1166,23 @@ mod discovery_tests {
         assert_eq!(next.unwrap_err().kind, ErrorKind::Failed);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn released_managed_discovery_ends_its_event_stream() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let state = state_with_stop(Ok(()), stops);
+        let mut discovery = ManagedDiscovery {
+            events: stream::pending::<Result<AdapterEvent>>().boxed(),
+            lease: lease(&state, starts).await,
+        };
+
+        assert_eq!(discovery.release().await.unwrap(), DiscoveryRelease::DiscoveryStopped);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), discovery.next())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn device_event(address: &str) -> Event {

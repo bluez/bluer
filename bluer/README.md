@@ -104,7 +104,9 @@ event streams use the same limits and end when an overflow occurs.
 
 `Adapter::discover_devices_managed` returns a fallible discovery stream with an
 explicit `release` method. `AdvertisementHandle::unregister` waits for confirmed
-advertisement removal. The existing drop-based APIs remain available.
+advertisement removal. These cleanup operations continue after caller
+cancellation, and later calls return the stored result. The existing drop-based
+APIs remain available.
 
 Crate features
 --------------

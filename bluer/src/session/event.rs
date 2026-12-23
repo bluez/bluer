@@ -71,7 +71,7 @@ struct QueueState {
 
 struct QueueShared {
     state: Mutex<QueueState>,
-    limits: Option<QueueLimits>,
+    limits: QueueLimits,
 }
 
 struct Charge {
@@ -104,7 +104,7 @@ impl Drop for Charge {
 struct Retained<T> {
     value: T,
     bytes: usize,
-    charge: Charge,
+    charge: Option<Charge>,
 }
 
 enum QueueItem<T> {
@@ -157,7 +157,7 @@ enum SendOutcome {
 
 struct QueueSender<T> {
     tx: QueueTx<T>,
-    shared: Arc<QueueShared>,
+    shared: Option<Arc<QueueShared>>,
 }
 
 impl<T> Clone for QueueSender<T> {
@@ -173,12 +173,20 @@ impl<T> QueueSender<T> {
 
     #[cfg(test)]
     fn usage(&self) -> (usize, usize) {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.as_ref().unwrap().state.lock().unwrap();
         (state.count, state.bytes)
     }
 
     fn try_send(&self, value: T, bytes: usize) -> SendOutcome {
-        let mut state = self.shared.state.lock().unwrap();
+        let Some(shared) = &self.shared else {
+            let item = QueueItem::Value(Retained { value, bytes: 0, charge: None });
+            return match self.tx.try_send(item) {
+                Ok(()) => SendOutcome::Accepted,
+                Err(_) => SendOutcome::Closed,
+            };
+        };
+
+        let mut state = shared.state.lock().unwrap();
         if state.terminated {
             return SendOutcome::Terminated;
         }
@@ -186,25 +194,24 @@ impl<T> QueueSender<T> {
             return SendOutcome::Closed;
         }
 
-        if let Some(limits) = self.shared.limits {
-            let count_overflow = state.count >= limits.count;
-            let byte_overflow = bytes > limits.max_item_bytes
-                || state.bytes.checked_add(bytes).map_or(true, |sum| sum > limits.bytes);
-            if count_overflow || byte_overflow {
-                state.terminated = true;
-                let _ = self.tx.try_send(QueueItem::Terminal(Error::new(ErrorKind::EventQueueOverflow)));
-                return SendOutcome::Overflow;
-            }
+        let limits = shared.limits;
+        let count_overflow = state.count >= limits.count;
+        let byte_overflow = bytes > limits.max_item_bytes
+            || state.bytes.checked_add(bytes).map_or(true, |sum| sum > limits.bytes);
+        if count_overflow || byte_overflow {
+            state.terminated = true;
+            let _ = self.tx.try_send(QueueItem::Terminal(Error::new(ErrorKind::EventQueueOverflow)));
+            return SendOutcome::Overflow;
         }
 
         state.count += 1;
         state.bytes += bytes;
-        let charge = Charge { shared: self.shared.clone(), count: 1, bytes, armed: true };
-        let item = QueueItem::Value(Retained { value, bytes, charge });
+        let charge = Charge { shared: shared.clone(), count: 1, bytes, armed: true };
+        let item = QueueItem::Value(Retained { value, bytes, charge: Some(charge) });
         match self.tx.try_send(item) {
             Ok(()) => SendOutcome::Accepted,
             Err(QueueItem::Value(mut retained)) => {
-                retained.charge.release_locked(&mut state);
+                retained.charge.as_mut().unwrap().release_locked(&mut state);
                 if self.tx.is_closed() {
                     SendOutcome::Closed
                 } else {
@@ -218,7 +225,10 @@ impl<T> QueueSender<T> {
     }
 
     fn terminate(&self, error: Error) {
-        let mut state = self.shared.state.lock().unwrap();
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let mut state = shared.state.lock().unwrap();
         if !state.terminated {
             state.terminated = true;
             let _ = self.tx.try_send(QueueItem::Terminal(error));
@@ -272,19 +282,18 @@ fn bounded_queue<T>(
     let (tx, rx) = tokio::sync::mpsc::channel(capacity);
     let shared = Arc::new(QueueShared {
         state: Mutex::new(QueueState::default()),
-        limits: Some(QueueLimits { count, bytes, max_item_bytes }),
+        limits: QueueLimits { count, bytes, max_item_bytes },
     });
     Ok((
-        QueueSender { tx: QueueTx::Bounded(tx), shared },
+        QueueSender { tx: QueueTx::Bounded(tx), shared: Some(shared) },
         QueueReceiver { rx: QueueRx::Bounded(rx), terminal_seen: false },
     ))
 }
 
 fn unbounded_queue<T>() -> (QueueSender<T>, QueueReceiver<T>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let shared = Arc::new(QueueShared { state: Mutex::new(QueueState::default()), limits: None });
     (
-        QueueSender { tx: QueueTx::Unbounded(tx), shared },
+        QueueSender { tx: QueueTx::Unbounded(tx), shared: None },
         QueueReceiver { rx: QueueRx::Unbounded(rx), terminal_seen: false },
     )
 }
@@ -416,6 +425,12 @@ pub(crate) struct SubscriptionReq {
     ready_tx: oneshot::Sender<Result<EventReceiver>>,
 }
 
+async fn reject_subscriptions(mut sub_rx: mpsc::Receiver<SubscriptionReq>, error: Error) {
+    while let Some(SubscriptionReq { ready_tx, .. }) = sub_rx.next().await {
+        let _ = ready_tx.send(Err(error.clone()));
+    }
+}
+
 pub(super) fn validate_limits(limits: EventLimits) -> Result<()> {
     let _ = limits
         .raw_event_count
@@ -497,8 +512,9 @@ impl Event {
             }
             None => unbounded_queue(),
         };
+        let bounded = limits.is_some();
         let handle_msg = move |message: Message| {
-            let bytes = message_len(&message);
+            let bytes = if bounded { message_len(&message) } else { 0 };
             let _ = msg_tx.try_send(message, bytes);
             true
         };
@@ -514,15 +530,15 @@ impl Event {
             log::trace!("Starting event loop for {}", &connection.unique_name());
             let mut subscriptions = Subscriptions::new(limits);
 
-            loop {
+            let terminal_error = loop {
                 select! {
                     message = msg_rx.next() => match message {
                         Some(Ok((message, bytes))) => dispatch_message(&mut subscriptions, message, bytes),
                         Some(Err(error)) => {
-                            subscriptions.terminate_all(error);
-                            break;
+                            subscriptions.terminate_all(error.clone());
+                            break Some(error);
                         }
-                        None => break,
+                        None => break None,
                     },
                     request = sub_rx.next() => match request {
                         Some(SubscriptionReq { path, child_objects, ready_tx }) => {
@@ -532,14 +548,17 @@ impl Event {
                                 subscriptions.prune_closed();
                             }
                         }
-                        None => break,
+                        None => break None,
                     }
                 }
-            }
+            };
 
             let _ = connection.remove_match(msg_match_add.token()).await;
             let _ = connection.remove_match(msg_match_removed.token()).await;
             let _ = connection.remove_match(msg_match_prop.token()).await;
+            if let Some(error) = terminal_error {
+                reject_subscriptions(sub_rx, error).await;
+            }
             log::trace!("Terminated event loop for {}", &connection.unique_name());
         });
 
@@ -670,6 +689,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_dispatcher_rejects_late_subscriptions_with_same_error() {
+        let (mut sub_tx, sub_rx) = mpsc::channel(1);
+        tokio::spawn(reject_subscriptions(sub_rx, Error::new(ErrorKind::EventQueueOverflow)));
+
+        let error = Event::subscribe(&mut sub_tx, "/test".into(), false).await.unwrap_err();
+
+        assert_overflow(error);
+    }
+
+    #[tokio::test]
     async fn subscription_limit_rejects_only_the_new_request() {
         let mut one = limits();
         one.max_subscriptions = 1;
@@ -717,5 +746,12 @@ mod tests {
 
         drop(rx);
         assert_eq!(tx.usage(), (0, 0));
+    }
+
+    #[test]
+    fn unbounded_queue_has_no_accounting_state() {
+        let (tx, _rx) = unbounded_queue::<u8>();
+
+        assert!(tx.shared.is_none());
     }
 }
