@@ -1,34 +1,21 @@
 //! Bluetooth session.
 
-use dbus::{
-    arg::Variant,
-    message::MatchRule,
-    nonblock::{
-        stdintf::org_freedesktop_dbus::{
-            ObjectManagerInterfacesAdded, ObjectManagerInterfacesRemoved, PropertiesPropertiesChanged,
-        },
-        SyncConnection,
-    },
-    strings::BusName,
-    Message,
-};
+mod event;
+
+use dbus::{message::MatchRule, nonblock::SyncConnection};
 use dbus_crossroads::{Crossroads, IfaceToken};
 use dbus_tokio::connection;
 use futures::{
     channel::{mpsc, oneshot},
     lock::Mutex,
-    Future, SinkExt, Stream, StreamExt,
+    Future, Stream, StreamExt,
 };
-use lazy_static::lazy_static;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::{Debug, Formatter},
     sync::{Arc, Weak},
 };
-use tokio::{
-    select,
-    task::{spawn_blocking, JoinHandle},
-};
+use tokio::task::{spawn_blocking, JoinHandle};
 
 use crate::{
     adapter,
@@ -36,8 +23,11 @@ use crate::{
     agent::{Agent, AgentHandle, RegisteredAgent},
     all_dbus_objects, gatt,
     monitor::RegisteredMonitor,
-    parent_path, Adapter, DiscoveryFilter, Error, ErrorKind, InternalErrorKind, Result, SERVICE_NAME,
+    Adapter, DiscoveryFilter, Error, ErrorKind, Result,
 };
+
+pub(crate) use self::event::Event;
+use self::event::{EventReceiver, LegacyEventReceiver, SubscriptionReq};
 
 #[cfg(feature = "mesh")]
 use crate::mesh::{
@@ -137,9 +127,14 @@ impl SessionInner {
         }
     }
 
-    pub async fn events(
+    pub async fn events(&self, path: dbus::Path<'static>, child_objects: bool) -> Result<LegacyEventReceiver> {
+        let events = self.events_fallible(path, child_objects).await?;
+        Ok(events.into_legacy())
+    }
+
+    pub(crate) async fn events_fallible(
         &self, path: dbus::Path<'static>, child_objects: bool,
-    ) -> Result<mpsc::UnboundedReceiver<Event>> {
+    ) -> Result<EventReceiver> {
         Event::subscribe(&mut self.event_sub_tx.clone(), path, child_objects).await
     }
 }
@@ -170,6 +165,30 @@ pub struct Session {
     inner: Arc<SessionInner>,
 }
 
+/// Limits for retained Bluetooth session events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventLimits {
+    /// Maximum active event subscriptions.
+    pub max_subscriptions: usize,
+    /// Maximum retained raw D-Bus events.
+    pub raw_event_count: usize,
+    /// Maximum retained raw D-Bus event bytes.
+    pub raw_event_bytes: usize,
+    /// Maximum marshalled bytes for one D-Bus event.
+    pub max_event_bytes: usize,
+    /// Maximum retained events in each subscription.
+    pub subscriber_event_count: usize,
+    /// Maximum retained event bytes in each subscription.
+    pub subscriber_event_bytes: usize,
+}
+
+/// Bluetooth session configuration.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionConfig {
+    /// Optional event retention limits. The default event dispatcher is unbounded.
+    pub event_limits: Option<EventLimits>,
+}
+
 impl Debug for Session {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "Session {{ {} }}", self.inner.connection.unique_name())
@@ -192,6 +211,16 @@ impl Session {
     ///
     /// This establishes a connection to the system Bluetooth daemon over D-Bus.
     pub async fn new() -> Result<Self> {
+        Self::new_with_config(SessionConfig::default()).await
+    }
+
+    /// Create a new Bluetooth session with the specified configuration.
+    ///
+    /// This establishes a connection to the system Bluetooth daemon over D-Bus.
+    pub async fn new_with_config(config: SessionConfig) -> Result<Self> {
+        if let Some(limits) = config.event_limits {
+            event::validate_limits(limits)?;
+        }
         let (resource, connection) = spawn_blocking(connection::new_system_sync).await??;
         let dbus_task = tokio::spawn(resource);
         log::trace!("Connected to D-Bus with unique name {}", &connection.unique_name());
@@ -227,7 +256,7 @@ impl Session {
         let provision_agent_token = RegisteredProvisionAgent::register_interface(&mut crossroads);
 
         let (event_sub_tx, event_sub_rx) = mpsc::channel(1);
-        Event::handle_connection(connection.clone(), event_sub_rx).await?;
+        Event::handle_connection(connection.clone(), event_sub_rx, config.event_limits).await?;
 
         let inner = Arc::new(SessionInner {
             connection: connection.clone(),
@@ -372,200 +401,5 @@ impl Session {
             }
         });
         Ok(events)
-    }
-}
-
-/// A D-Bus object or property event.
-#[derive(Debug)]
-pub(crate) enum Event {
-    /// Object or object interfaces added.
-    ObjectAdded { object: dbus::Path<'static>, interfaces: HashSet<String> },
-    /// Object or object interfaces removed.
-    ObjectRemoved { object: dbus::Path<'static>, interfaces: HashSet<String> },
-    /// Properties changed.
-    PropertiesChanged { object: dbus::Path<'static>, interface: String, changed: dbus::arg::PropMap },
-}
-
-impl Clone for Event {
-    fn clone(&self) -> Self {
-        match self {
-            Self::ObjectAdded { object, interfaces } => {
-                Self::ObjectAdded { object: object.clone(), interfaces: interfaces.clone() }
-            }
-            Self::ObjectRemoved { object, interfaces } => {
-                Self::ObjectRemoved { object: object.clone(), interfaces: interfaces.clone() }
-            }
-            Self::PropertiesChanged { object, interface, changed } => Self::PropertiesChanged {
-                object: object.clone(),
-                interface: interface.clone(),
-                changed: changed.iter().map(|(k, v)| (k.clone(), Variant(v.0.box_clone()))).collect(),
-            },
-        }
-    }
-}
-
-/// D-Bus events subscription request.
-pub(crate) struct SubscriptionReq {
-    path: dbus::Path<'static>,
-    child_objects: bool,
-    tx: mpsc::UnboundedSender<Event>,
-    ready_tx: oneshot::Sender<()>,
-}
-
-impl Event {
-    /// Spawns a task that handles events for the specified connection.
-    pub(crate) async fn handle_connection(
-        connection: Arc<SyncConnection>, mut sub_rx: mpsc::Receiver<SubscriptionReq>,
-    ) -> Result<()> {
-        use dbus::message::SignalArgs;
-        lazy_static! {
-            static ref SERVICE_NAME_BUS: BusName<'static> = BusName::new(SERVICE_NAME).unwrap();
-            static ref SERVICE_NAME_REF: Option<&'static BusName<'static>> = Some(&SERVICE_NAME_BUS);
-        }
-
-        let (msg_tx, mut msg_rx) = mpsc::unbounded();
-        let handle_msg = move |msg: Message| {
-            let _ = msg_tx.unbounded_send(msg);
-            true
-        };
-
-        let rule_add = ObjectManagerInterfacesAdded::match_rule(*SERVICE_NAME_REF, None);
-        let msg_match_add = connection.add_match(rule_add).await?.msg_cb(handle_msg.clone());
-
-        let rule_removed = ObjectManagerInterfacesRemoved::match_rule(*SERVICE_NAME_REF, None);
-        let msg_match_removed = connection.add_match(rule_removed).await?.msg_cb(handle_msg.clone());
-
-        let rule_prop = PropertiesPropertiesChanged::match_rule(*SERVICE_NAME_REF, None);
-        let msg_match_prop = connection.add_match(rule_prop).await?.msg_cb(handle_msg.clone());
-
-        tokio::spawn(async move {
-            log::trace!("Starting event loop for {}", &connection.unique_name());
-
-            struct Subscription {
-                child_objects: bool,
-                tx: mpsc::UnboundedSender<Event>,
-            }
-            let mut subs: HashMap<String, Vec<Subscription>> = HashMap::new();
-
-            loop {
-                select! {
-                    msg_opt = msg_rx.next() => {
-                        match msg_opt {
-                            Some(msg) => {
-                                // Properties changed.
-                                if let (Some(object), Some(PropertiesPropertiesChanged { interface_name, changed_properties, .. })) =
-                                    (msg.path(), PropertiesPropertiesChanged::from_message(&msg))
-                                {
-                                    // Check for direct path match for PropertiesChanged event.
-                                    if let Some(path_subs) = subs.get_mut(&*object) {
-                                        let evt = Self::PropertiesChanged {
-                                            object: object.clone().into_static(),
-                                            interface: interface_name,
-                                            changed: changed_properties,
-                                        };
-                                        log::trace!("Event: {:?}", &evt);
-                                        path_subs.retain(|sub| sub.tx.unbounded_send(evt.clone()).is_ok());
-                                        if path_subs.is_empty() {
-                                            subs.remove(&*object);
-                                        }
-                                    }
-                                }
-
-                                // Objects added.
-                                if let Some(ObjectManagerInterfacesAdded { object, interfaces }) =
-                                    ObjectManagerInterfacesAdded::from_message(&msg)
-                                {
-                                    // Check for parent path match for ObjectAdded event.
-                                    let parent = parent_path(&object);
-                                    if let Some(parent_subs) = subs.get_mut(&*parent) {
-                                        let evt = Self::ObjectAdded {
-                                            object,
-                                            interfaces: interfaces.into_keys().collect(),
-                                        };
-                                        log::trace!("Event: {:?}", &evt);
-                                        parent_subs.retain(|sub| {
-                                            if sub.child_objects {
-                                                sub.tx.unbounded_send(evt.clone()).is_ok()
-                                            } else {
-                                                true
-                                            }
-                                        });
-                                        if parent_subs.is_empty() {
-                                            subs.remove(&*parent);
-                                        }
-                                    }
-                                }
-
-                                // Object removed.
-                                if let Some(ObjectManagerInterfacesRemoved { object, interfaces, .. }) =
-                                    ObjectManagerInterfacesRemoved::from_message(&msg)
-                                {
-                                    // Remove subscriptions for removed object.
-                                    // This ends the event streams of the subscriptions.
-                                    if subs.remove(&*object).is_some() {
-                                        log::trace!("Event subscription for {} ended because object was removed", &object);
-                                    }
-
-                                    // Check for parent path match for ObjectRemoved event.
-                                    let parent = parent_path(&object);
-                                    if let Some(parent_subs) = subs.get_mut(&*parent) {
-                                        let evt = Self::ObjectRemoved { object, interfaces: interfaces.into_iter().collect() };
-                                        log::trace!("Event: {:?}", &evt);
-                                        parent_subs.retain(|sub| {
-                                            if sub.child_objects {
-                                                sub.tx.unbounded_send(evt.clone()).is_ok()
-                                            } else {
-                                                true
-                                            }
-                                        });
-                                        if parent_subs.is_empty() {
-                                            subs.remove(&*parent);
-                                        }
-                                    }
-                                }
-                            },
-                            None => break,
-                        }
-                    },
-                    sub_opt = sub_rx.next() => {
-                        match sub_opt {
-                            Some(SubscriptionReq { path, child_objects, tx, ready_tx }) => {
-                                log::trace!("Adding event subscription for {} with child_objects={:?}", &path, &child_objects);
-                                let _ = ready_tx.send(());
-                                let path_subs = subs.entry(path.to_string()).or_default();
-                                path_subs.push(Subscription {
-                                    child_objects, tx
-                                });
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-
-            let _ = connection.remove_match(msg_match_add.token()).await;
-            let _ = connection.remove_match(msg_match_removed.token()).await;
-            let _ = connection.remove_match(msg_match_prop.token()).await;
-            log::trace!("Terminated event loop for {}", &connection.unique_name());
-        });
-
-        Ok(())
-    }
-
-    /// Subscribe to D-Bus events for specified path.
-    ///
-    /// If `child_objects` is [true] events about *direct* child objects being added and removed
-    /// will also be delivered.
-    pub(crate) async fn subscribe(
-        sub_tx: &mut mpsc::Sender<SubscriptionReq>, path: dbus::Path<'static>, child_objects: bool,
-    ) -> Result<mpsc::UnboundedReceiver<Event>> {
-        let (tx, rx) = mpsc::unbounded();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        sub_tx
-            .send(SubscriptionReq { path, child_objects, tx, ready_tx })
-            .await
-            .map_err(|_| Error::new(ErrorKind::Internal(InternalErrorKind::DBusConnectionLost)))?;
-        ready_rx.await.map_err(|_| Error::new(ErrorKind::Internal(InternalErrorKind::DBusConnectionLost)))?;
-        Ok(rx)
     }
 }

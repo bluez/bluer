@@ -642,6 +642,12 @@ pub enum ErrorKind {
     /// the discovery filter cannot be changed while a discovery session is active
     #[strum(disabled)]
     DiscoveryActive,
+    /// the Bluetooth event queue exceeded its configured limit
+    #[strum(disabled)]
+    EventQueueOverflow,
+    /// the Bluetooth event subscription limit was reached
+    #[strum(disabled)]
+    EventSubscriptionLimit,
     /// joining the mesh network failed: {0}
     #[cfg(feature = "mesh")]
     #[cfg_attr(docsrs, doc(cfg(feature = "mesh")))]
@@ -792,6 +798,8 @@ impl From<Error> for std::io::Error {
             ErrorKind::NotFound => E::NotFound,
             ErrorKind::DiscoveryActive => E::PermissionDenied,
             ErrorKind::AdvertisementMonitorRejected => E::InvalidInput,
+            ErrorKind::EventQueueOverflow => E::Other,
+            ErrorKind::EventSubscriptionLimit => E::Other,
             #[cfg(feature = "mesh")]
             ErrorKind::MeshJoinFailed(_) => E::ConnectionRefused,
             #[cfg(feature = "mesh")]
